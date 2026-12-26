@@ -18,6 +18,7 @@ test "webm, old camcorders and music with a cover" {
     let song = Probe.read("  Stream #0:0: Audio: mp3, 44100 Hz\n  Stream #0:1: Video: mjpeg, yuvj420p, 500x500, 90k tbr (attached pic)")
     assert song.audio && !song.video
     assert Probe.read("nonsense") == Probe {}
+    assert Probe.read("Input #0, tty, from 'a.txt':\n  Stream #0:0: Video: ansi, pal8, 640x400, 25 fps, 25 tbr, 25 tbn") == Probe {}
 }
 
 test "frame rates" {

@@ -152,7 +152,8 @@ pub fn Probe.read(text: str) -> Probe {
             let turn = lead(if r.starts_with("-") { r[1..r.len()].clone() } else { r.clone() })
             if turn == 90 || turn == 270 || turn == 89 || turn == 269 { let w = p.w; p.w = p.h; p.h = w }
         }
-        if !line.contains("Stream #") { continue }
+        // ffmpeg can draw text files as pictures, which nobody means to import.
+        if !line.contains("Stream #") || line.contains(" Video: ansi") { continue }
         if line.contains(" Audio: ") { p.audio = true }
         if !line.contains(" Video: ") || line.contains("(attached pic)") || p.video { continue }
         p.hdr = line.contains("smpte2084") || line.contains("arib-std-b67")
