@@ -1,0 +1,14 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/dist
+settings.json
+/build
+/media
+session.papercut
+notes.md

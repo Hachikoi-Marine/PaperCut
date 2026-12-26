@@ -1,0 +1,39 @@
+/// The Linux side of what app/platform.blood, app/win32.blood and app/update.blood do on Windows.
+namespace papercut
+
+pub extern service Win {
+    fn sleep(ms: u32) = "papercut_sleep"
+    fn where(what: i32, mut out: [u8]) -> i64 = "papercut_where"
+    fn only() -> i32 = "papercut_only"
+    fn say(text: [u8]) = "papercut_say"
+}
+
+fn place(what: i32) -> str needs { Win } {
+    let b: Vec<u8> = []
+    for _ in 0..4096u64 { b.push(0) }
+    let n = Win.where(what, mut b)
+    std.text.from_utf8_slice(b.view_of()[0..std.num.max(n, 0).to_u64()]) ?? ""
+}
+
+pub fn data_dir() -> str needs { Win, std.Unsafe } { place(0) }
+/// Settings are read from here by the shared code.
+pub fn exe_dir() -> str needs { Win, std.Unsafe } { place(0) }
+/// The AppImage carries ffmpeg next to the program.
+pub fn ffmpeg_path() -> str needs { Win, std.Unsafe } { "${place(1)}ffmpeg" }
+pub fn ready_ffmpeg(path: str) -> bool needs { Cut } { Cut.unpack(raw(path)) != 0 }
+
+pub fn named(s: str) -> str { s.clone() }
+pub fn complain(text: str) needs { Win, std.Unsafe } { Win.say(raw(text)) }
+pub fn report(text: str) needs { std.sys.Fs, Win, std.Unsafe } { Win.say(raw(text)) }
+pub fn other_window() -> bool needs { Win, std.Unsafe } {
+    if Win.only() != 0 { return false }
+    complain("$NAME is already open.")
+    true
+}
+pub fn opened() needs { Win, std.Unsafe } {}
+pub fn closed() needs { Win, std.Unsafe } {}
+
+// The AppImage doesn't update itself.
+pub fn check_update(mut s: State) -> bool needs { Win, std.Unsafe } { false }
+pub fn run_self(what: str) needs { Win, std.Unsafe } {}
+pub fn version_text(v: u32) -> str { "$v" }

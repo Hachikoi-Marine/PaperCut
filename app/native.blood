@@ -1,0 +1,37 @@
+/// What the C files do for the app: media.c on every system, host_win.c or host_linux.c underneath.
+namespace papercut
+
+pub extern service Cut {
+    fn load(slot: i32, dir: [u8]) -> i32 = "papercut_load"
+    fn unload() = "papercut_unload"
+    fn frames(slot: i32) -> i64 = "papercut_frames"
+    fn samples(slot: i32) -> i64 = "papercut_samples"
+    fn peak(slot: i32, from: i64, n: i64) -> i32 = "papercut_peak"
+    fn compose(w: i32, h: i32, a: i32, a_from: i64, b: i32, b_from: i64, join: i32, done: f32, mut out: [u8]) -> i32 = "papercut_compose"
+    fn mix_begin() = "papercut_mix_begin"
+    fn mix_add(slot: i32, src: i64, at: i64, n: i64, g0: f32, g1: f32) = "papercut_mix_add"
+    fn mix_commit() = "papercut_mix_commit"
+    fn mix_save(path: [u8], total: i64) -> i32 = "papercut_mix_save"
+    fn play(sample: i64) = "papercut_play"
+    fn stop() = "papercut_stop"
+    fn playhead() -> i64 = "papercut_playhead"
+    fn run(args: [u8], cwd: [u8], log: [u8]) -> i32 = "papercut_run"
+    fn poll(job: i32) -> i32 = "papercut_poll"
+    fn kill(job: i32) = "papercut_kill"
+    fn ask(kind: i32, name: [u8]) -> i32 = "papercut_ask"
+    fn answer(mut out: [u8]) -> i64 = "papercut_answer"
+    fn stat(path: [u8], when: i32) -> i64 = "papercut_stat"
+    fn rename(from: [u8], to: [u8]) -> i32 = "papercut_rename"
+    fn delete(path: [u8]) -> i32 = "papercut_delete"
+    fn remove_dir(path: [u8]) -> i32 = "papercut_remove_dir"
+    fn reveal(path: [u8]) = "papercut_reveal"
+    fn unpack(path: [u8]) -> i32 = "papercut_unpack"
+}
+
+pub const ASK_IMPORT: i32 = 0
+pub const ASK_OPEN: i32 = 1
+pub const ASK_SAVE: i32 = 2
+pub const ASK_EXPORT: i32 = 3
+
+fn raw(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+fn file_size(path: str) -> i64 needs { Cut } { Cut.stat(raw(path), 0) }

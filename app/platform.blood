@@ -1,0 +1,33 @@
+/// The few things the window needs that differ between Windows and Linux. linux/app has the other one.
+namespace papercut
+
+/// Where the settings, the session and the converted media are, with a slash at the end.
+pub fn data_dir() -> str needs { Win, std.Unsafe } { exe_dir().replace("\\", "/") }
+pub fn ffmpeg_path() -> str needs { Win, std.Unsafe } { "${data_dir()}ffmpeg.exe" }
+pub fn ready_ffmpeg(path: str) -> bool needs { Cut } { Cut.unpack(raw(path)) != 0 }
+
+pub fn our_window() -> u64 needs { Win, std.Unsafe } {
+    let title = named(NAME)
+    Win.find_window(0, 0, wide(4, "BloodUiWindowClass"), wide(5, title))
+}
+
+/// Brings the window that is already open to the front, if there is one.
+pub fn other_window() -> bool needs { Win, std.Unsafe } {
+    let w = our_window()
+    if w != 0 { let _ = Win.set_foreground(w) }
+    w != 0
+}
+
+pub fn opened() needs { Win, std.Unsafe } { wr(SHARED, W_UI, Win.thread_id()); if is_installed() { run_self("--check") } }
+pub fn closed() needs { Win, std.Unsafe } { wr(SHARED, W_UI, 0) }
+
+/// Picks up a new version that the check found.
+pub fn check_update(mut s: State) -> bool needs { Win, std.Unsafe } {
+    let v = newer(rd(SHARED, W_UPDATE))
+    let changed = v != s.update
+    s.update = v
+    changed
+}
+
+/// Says what went wrong when there is no window.
+pub fn report(text: str) needs { std.sys.Fs, Win, std.Unsafe } { let _ = std.sys.write_text("${data_dir()}render-error.txt", text) ?? () }

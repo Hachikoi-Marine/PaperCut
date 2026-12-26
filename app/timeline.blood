@@ -1,0 +1,275 @@
+/// The timeline: where things are on it, how it is drawn and what the mouse does there.
+namespace papercut
+
+const HEADS: f32 = 128.0
+const RULER_H: f32 = 26.0
+const VIDEO_H: f32 = 64.0
+const AUDIO_H: f32 = 48.0
+const GAP: f32 = 4.0
+/// How close to an end of a clip the mouse has to be to trim it.
+const EDGE: f32 = 7.0
+
+@derive(Copy, Eq)
+pub enum Drag {
+    None
+    Scrub
+    Range { from: i64 }
+    /// `grab` is how far into the clip it was taken, in frames.
+    Move { id: u64, grab: i64, track: u64 }
+    TrimStart { id: u64 }
+    TrimEnd { id: u64 }
+}
+
+@derive(Copy)
+pub struct Touch { x: f32, y: f32, shift: bool = false, what: u8 = 0 }
+const DOWN: u8 = 0
+const MOVED: u8 = 1
+const UP: u8 = 2
+const GONE: u8 = 3
+
+pub fn lanes_height(audio: u64) -> f32 { RULER_H + GAP + VIDEO_H + (AUDIO_H + GAP) * audio.to_f32() + GAP }
+
+fn x_of(s: State, frame: i64) -> f32 { ((frame.to_f64() / s.project.fps() - s.left) * s.zoom.to_f64()).to_f32() }
+fn frame_of(s: State, x: f32) -> i64 { std.num.max(std.f64.round((x.to_f64() / s.zoom.to_f64() + s.left) * s.project.fps()).to_i64(), 0) }
+
+/// 0 for video, then the audio tracks. `.None` on the ruler and below the last track.
+fn lane_at(s: State, y: f32) -> Option<u64> {
+    let top = RULER_H + GAP
+    if y < top { return .None }
+    if y < top + VIDEO_H + GAP { return .Some(0) }
+    let n = ((y - top - VIDEO_H - GAP) / (AUDIO_H + GAP)).to_u64() + 1
+    if n > s.project.edit.audio.len() { .None } else { .Some(n) }
+}
+
+fn clip_at(s: State, lane: u64, x: f32) -> Option<Clip> {
+    let f = ((x.to_f64() / s.zoom.to_f64() + s.left) * s.project.fps()).to_i64()
+    let clips = if lane == 0 { s.project.edit.video.clone() } else { s.project.edit.audio[lane - 1].clips.clone() }
+    for c in clips { if c.covers(f) { return .Some(c) } }
+    .None
+}
+
+/// Moves `frame` onto the playhead or the end of a clip when it is close to one.
+fn snap(s: State, e: Edit, frame: i64, but: u64) -> i64 {
+    let near = (8.0 / s.zoom.to_f64() * s.project.fps()).to_i64()
+    let best = frame
+    let off = near + 1
+    let spots: Vec<i64> = [0, s.head]
+    for c in e.video { if c.id != but { spots.push(c.at); spots.push(c.end()) } }
+    for t in e.audio { for c in t.clips { if c.id != but { spots.push(c.at); spots.push(c.end()) } } }
+    for p in spots { let d = std.num.max(p - frame, frame - p); if d < off { off = d; best = p } }
+    best
+}
+
+fn touch(mut s: State, t: Touch) needs { std.sys.Fs, Cut } {
+    match t.what {
+        DOWN => {
+            s.drag_x = t.x
+            s.moved = false
+            s.base = s.project.edit.clone()
+            let at = frame_of(s, t.x)
+            if t.shift { s.drag = .Range { from: at }; s.range = .None; return }
+            let lane = lane_at(s, t.y)
+            let hit: Option<Clip> = .None
+            if lane is .Some(n) { hit = clip_at(s, n, t.x) }
+            let .Some(c) = hit else {
+                s.sel = 0
+                if t.y >= RULER_H { s.range = .None }
+                s.drag = .Scrub
+                seek(mut s, at)
+                return
+            }
+            s.sel = c.id
+            let (x0, x1) = (x_of(s, c.at), x_of(s, c.end()))
+            let edge = std.num.min(EDGE, (x1 - x0) / 4.0)
+            s.drag = if t.x - x0 < edge { Drag.TrimStart { id: c.id } } else if x1 - t.x < edge { Drag.TrimEnd { id: c.id } } else { Drag.Move { id: c.id, grab: at - c.at, track: lane ?? 0 } }
+        }
+        MOVED => {
+            if s.drag == Drag.None { return }
+            if !s.moved && std.f32.abs(t.x - s.drag_x) < 4.0 && !(s.drag is .Move { .. }) { return }
+            let at = frame_of(s, t.x)
+            match s.drag {
+                .Scrub => { seek(mut s, at); return }
+                .Range { from } => { s.range = if at == from { Option<(i64, i64)>.None } else { .Some((std.num.min(from, at), std.num.max(from, at))) }; return }
+                _ => {}
+            }
+            let lane = lane_at(s, t.y)
+            if !s.moved && std.f32.abs(t.x - s.drag_x) < 4.0 && !changes_lane(s.drag, lane) { return }
+            s.moved = true
+            let e = s.base.clone()
+            match s.drag {
+                .Move { id, grab, track } => {
+                    if track == 0 { e.move_video(id, at) } else if e.clip(id) is .Some(c) {
+                        let want = std.num.max(at - grab, 0)
+                        let start = snap(s, s.base, want, id)
+                        let end = snap(s, s.base, want + c.len, id)
+                        let to = if start != want { start } else { end - c.len }
+                        let lane = std.num.max(lane ?? track, 1)
+                        if !e.move_audio(id, lane - 1, to) && !e.move_audio(id, lane - 1, want) { return }
+                    }
+                }
+                .TrimStart { id } => if e.clip(id) is .Some(c) { e.trim_start(id, snap(s, s.base, c.at + at - frame_of(s, s.drag_x), id) - c.at) }
+                .TrimEnd { id } => if e.clip(id) is .Some(c) { e.trim_end(id, snap(s, s.base, c.end() + at - frame_of(s, s.drag_x), id) - c.end(), media_frames(s, c.media)) }
+                _ => {}
+            }
+            s.project.edit = move e
+            refresh(mut s)
+        }
+        _ => {
+            let was = s.drag
+            s.drag = .None
+            if s.moved && s.project.edit != s.base {
+                s.past.push(s.base.clone())
+                s.future = []
+                s.saved = false
+                keep(mut s)
+            } else if t.what == UP && was is .Move { .. } { seek(mut s, frame_of(s, s.drag_x)) }
+        }
+    }
+}
+
+fn changes_lane(d: Drag, lane: Option<u64>) -> bool { if d is .Move { track, .. } { track > 0 && (lane ?? track) != track } else { false } }
+
+fn media_frames(s: State, media: i64) -> i64 { if media < 0 { 0 } else { s.project.media[media.to_u64()].frames } }
+
+/// Seconds between the numbers on the ruler.
+fn ruler_step(zoom: f32) -> i64 {
+    for n in [1i64, 2, 5, 10, 30, 60, 120, 300, 600, 1800] { if n.to_f32() * zoom >= 70.0 { return n } }
+    3600
+}
+
+fn gap_to(mut v: ui.View<Msg>, name: str, ix: u64, w: f32) { if w > 0.0 { v.row_at(name, ix, ui.Box { w: .Fixed(w), h: .Fixed(1.0) }) { mut _v => } } }
+
+fn ruler(s: State, mut v: ui.View<Msg>, w: f32) {
+    let st = v.style(words(11.0, ui.FACE_REGULAR, 0x71717A))
+    let step = ruler_step(s.zoom)
+    v.row("ruler", ui.Box { w: .Fixed(w), h: .Fixed(RULER_H), align: .Center, style: v.style(ui.Style { bg: .Some(rgb(0x111113)), clip_children: true }) }) { mut v =>
+        let n = (std.num.max(s.left, 0.0) / step.to_f64()).to_i64() + 1
+        let x: f32 = 0.0
+        if s.left <= 0.0 { n = 0 }
+        for i in 0..200u64 {
+            let to = ((n * step).to_f64() - s.left).to_f32() * s.zoom
+            if to > w - 44.0 { break }
+            gap_to(mut v, "space", i, to - x)
+            let t = n * step
+            v.row_at("mark", i, ui.Box { w: .Fixed(44.0), h: .Hug }) { mut v => v.text("t", "${t / 60}:${pad(t % 60, 2)}", st) }
+            x = to + 44.0
+            n += 1
+        }
+    }
+}
+
+/// The shape of the sound, one line every three points.
+fn wave(s: State, mut v: ui.View<Msg>, c: Clip, x0: f32, w: f32, h: f32) needs { Cut } {
+    let ink = ui.canvas.StrokeStyle { width: 1.6, ink: rgb(if c.mute { 0x4B5F58 } else { 0x6FCFAE }) }
+    let per = s.project.fps() / s.zoom.to_f64()
+    let done: f32 = 0.0
+    for part in 0..8u64 {
+        if done >= w { break }
+        let size = std.num.min(w - done, 720.0)
+        let start = c.from.to_f64() + (x0 + done - x_of(s, c.at)).to_f64() * per
+        v.canvas("wave$part", ui.Size { w: size, h }) { mut g, _t =>
+            let n = (size / 3.0).to_u64()
+            for i in 0..n {
+                let x = i.to_f32() * 3.0 + 1.0
+                let a = s.project.samples(1) .to_f64() * (start + x.to_f64() * per)
+                let p = Cut.peak(c.media.to_i32(), a.to_i64(), std.num.max((s.project.samples(1).to_f64() * per * 3.0).to_i64(), 1))
+                let tall = std.num.max(std.num.min(p.to_f32() / 255.0 * c.gain.to_f32() / 100.0, 1.0) * (h - 4.0), 1.0)
+                g.line(ui.canvas.Pt.new(x, (h - tall) / 2.0), ui.canvas.Pt.new(x, (h + tall) / 2.0), ink)
+            }
+        }
+        done += size
+    }
+}
+
+fn lane(s: State, mut v: ui.View<Msg>, track: u64, clips: [Clip], w: f32, h: f32, quiet: bool) needs { Cut } {
+    let bed = v.style(ui.Style { bg: .Some(rgb(PANEL_RGB)), clip_children: true, radius: 6.0 })
+    let name_ink = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(rgb(0xE4E4E7)), pad: ui.Insets.xy(7.0, 4.0) })
+    v.row_at("lane", track, ui.Box { w: .Fixed(w), h: .Fixed(h), style: bed }) { mut v =>
+        let x: f32 = 0.0
+        for c in clips {
+            let a = std.num.max(x_of(s, c.at), 0.0)
+            let b = std.num.min(x_of(s, c.end()), w)
+            if b <= 0.0 || a >= w || b - a < 0.5 { continue }
+            gap_to(mut v, "space", c.id, a - x)
+            x = b
+            let fill = if c.media < 0 { 0x050506u32 } else if track == 0 { VIDEO_RGB } else { AUDIO_RGB }
+            let on = c.id == s.sel
+            let st = v.style(ui.Style {
+                bg: .Some(rgb(fill)), radius: 5.0, clip_children: true, border_w: if on { 2.0 } else { 1.0 }
+                border: .Some(rgb(if on { 0xF4F4F5 } else { 0x0F0F11 })), opacity: if quiet { 0.45 } else { 1.0 }
+            })
+            v.stack_at("clip", c.id, ui.Box { w: .Fixed(b - a), h: .Fixed(h), style: st }) { mut v =>
+                if track > 0 { v.row("sound", ui.Box { w: .Fixed(b - a), h: .Fixed(h) }) { mut v => wave(s, mut v, c, a, b - a, h) } }
+                if track == 0 && c.join != JOIN_NONE {
+                    let place: u64 = if s.project.edit.find(c.id) is .Some(p) { p.ix } else { 0 }
+                    let (_, half) = join_span(s.project.edit.video, place)
+                    v.rect("join", ui.Box { w: .Fixed(std.num.max(x_of(s, c.at + half) - x_of(s, c.at), 4.0)), h: .Fixed(h), style: v.style(ui.Style { bg: .Some(rgb(ACCENT_RGB).with_alpha(0.55)) }) })
+                }
+                if b - a > 30.0 {
+                    let what = if c.media < 0 { "Black" } else { s.project.media[c.media.to_u64()].name.clone() }
+                    let more = if c.mute { "  (muted)" } else if c.gain != 100 { "  ${c.gain}%" } else { "" }
+                    v.text_box("name", "$what$more", .Fixed(b - a), .Hug, name_ink)
+                }
+            }
+        }
+    }
+}
+
+fn head_button(mut v: ui.View<Msg>, key: str, text: str, on: bool, move msg: Msg) {
+    v.button_styled(key, text, v.style(ui.Style {
+        font: ui.Font.aligned(11.0, ui.FACE_MEDIUM, .Center), radius: 6.0, pad: ui.Insets.xy(7.0, 4.0)
+        bg: .Some(rgb(if on { ACCENT_RGB } else { 0x232327 })), hover_bg: .Some(rgb(if on { 0xEC5D5E } else { 0x2E2E33 })), color: .Some(rgb(INK_RGB))
+    }), move msg)
+}
+
+pub fn timeline(s: State, mut v: ui.View<Msg>, w: f32) needs { Cut } {
+    let tall = lanes_height(s.project.edit.audio.len())
+    let name = v.style(words(12.0, ui.FACE_MEDIUM, MUTED_RGB))
+    v.row("timeline", ui.Box { w: .Fill, h: .Fixed(tall) }) { mut v =>
+        v.col("heads", ui.Box { w: .Fixed(HEADS), h: .Fixed(tall), gap: GAP, pad: ui.Insets { left: 14.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+            v.row("corner", ui.Box { h: .Fixed(RULER_H), align: .Center }) { mut v => head_button(mut v, "add", "+ Audio track", false, .AddTrack) }
+            v.row("video", ui.Box { h: .Fixed(VIDEO_H), align: .Center }) { mut v => v.text("n", "Video", name) }
+            for i in 0..s.project.edit.audio.len() {
+                v.row_ix(i, ui.Box { h: .Fixed(AUDIO_H), gap: 4.0, align: .Center }) { mut v =>
+                    v.text("n", "Audio ${i + 1}", name)
+                    v.space()
+                    head_button(mut v, "mute", "M", s.project.edit.audio[i].mute, .MuteTrack(i))
+                    if s.project.edit.audio.len() > 1 && s.project.edit.audio[i].clips.len() == 0 { head_button(mut v, "drop", "×", false, .DropTrack(i)) }
+                }
+            }
+        }
+        v.stack("area", ui.Box { w: .Fixed(w), h: .Fixed(tall), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            v.col("lanes", ui.Box { w: .Fixed(w), h: .Fixed(tall), gap: GAP }) { mut v =>
+                ruler(s, mut v, w)
+                lane(s, mut v, 0, s.project.edit.video, w, VIDEO_H, false)
+                for i in 0..s.project.edit.audio.len() { lane(s, mut v, i + 1, s.project.edit.audio[i].clips, w, AUDIO_H, s.project.edit.audio[i].mute) }
+            }
+            if s.range is .Some(r) {
+                let a = std.num.clamp(x_of(s, r.0), 0.0, w)
+                let b = std.num.clamp(x_of(s, r.1), 0.0, w)
+                v.row("range", ui.Box { w: .Fixed(w), h: .Fixed(tall) }) { mut v =>
+                    gap_to(mut v, "before", 0, a)
+                    v.rect("mark", ui.Box { w: .Fixed(std.num.max(b - a, 1.0)), h: .Fixed(tall - GAP), style: v.style(ui.Style { bg: .Some(rgb(0xF4F4F5).with_alpha(0.16)), border_w: 1.0, border: .Some(rgb(0xF4F4F5).with_alpha(0.5)) }) })
+                }
+            }
+            let x = x_of(s, s.head)
+            if x >= 0.0 && x <= w {
+                v.row("playhead", ui.Box { w: .Fixed(w), h: .Fixed(tall) }) { mut v =>
+                    gap_to(mut v, "before", 0, x - 1.0)
+                    v.rect("line", ui.Box { w: .Fixed(2.0), h: .Fixed(tall - GAP), style: v.style(ui.Style { bg: .Some(rgb(ACCENT_RGB)) }) })
+                }
+            }
+        }
+        v.on_input { move e =>
+            let t = Touch { x: e.x, y: e.y, shift: e.mods.shift }
+            match e.kind {
+                .Down { button, .. } => if button == ui.Button.Left { ui.Reply.Send(Msg.Touch(t)) } else { .Pass }
+                .Move => if s.drag == Drag.None { ui.Reply.Pass } else { .Send(Msg.Touch(Touch { what: MOVED, ..t })) }
+                .Up { .. } => .Send(Msg.Touch(Touch { what: UP, ..t }))
+                .Cancel => .Send(Msg.Touch(Touch { what: GONE, ..t }))
+                .Wheel { dx, dy, .. } => if e.mods.ctrl || e.mods.cmd { ui.Reply.Send(Msg.ZoomAt(if dy < 0.0 { 1.2 } else { 1.0 / 1.2 }, e.x)) } else { .Send(Msg.Slide(dx + dy)) }
+                _ => .Pass
+            }
+        }
+    }
+}

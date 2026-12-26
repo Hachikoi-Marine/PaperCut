@@ -1,0 +1,327 @@
+/// The project file, and the ffmpeg commands for bringing media in and for exporting. Nothing here
+/// runs anything, so all of it can be tested alone.
+///
+/// Anything ffmpeg can read is converted once, into a folder of its own:
+///   edit.mkv    the picture at full size, steady frame rate, made to be cut anywhere
+///   view.mjpg   the same frames, small, for the preview (view.txt has the size of each)
+///   sound.pcm   16-bit stereo at 48 kHz
+namespace papercut
+
+pub const RATE: i64 = 48000
+/// Between the arguments of a command, as host_*.c expects.
+pub const SEP: str = "\u{1f}"
+
+@derive(Eq, Show, std.Json)
+pub struct Media {
+    path: str
+    name: str
+    /// The folder with the converted files.
+    key: str
+    frames: i64 = 0
+    video: bool = false
+    audio: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Project {
+    version: u64 = 1
+    /// Frames per second, as a fraction.
+    num: i64 = 30
+    den: i64 = 1
+    /// The size of the picture. 0 until the first video decides it.
+    w: i64 = 0
+    h: i64 = 0
+    media: Vec<Media> = []
+    edit: Edit = Edit { audio: [Track {}] }
+}
+
+pub fn Project.text(p: Project) -> str {
+    let flat = std.json.encode<Project>(p)
+    std.json.format_pretty(flat) ?? flat
+}
+
+/// A project we can't use is `.None`. Clips are checked, because the rest relies on them.
+pub fn Project.parse(text: str) -> Option<Project> {
+    let p = try { std.json.decode<Project>(text)? } catch { _ => return .None }
+    if p.version != 1 || p.num <= 0 || p.den <= 0 || p.num > 1000000 || p.den > 100000 || p.w < 0 || p.h < 0 || p.w > 16384 || p.h > 16384 { return .None }
+    for c in p.edit.video { if !sound_clip(c, p.media.len()) { return .None } }
+    for t in p.edit.audio { for c in t.clips { if !sound_clip(c, p.media.len()) { return .None } } }
+    for m in p.media { if !plain_key(m.key) { return .None } }
+    if p.edit.audio.len() == 0 { p.edit.audio.push(Track {}) }
+    p.edit.settle()
+    .Some(move p)
+}
+
+const MOST_FRAMES: i64 = 100000000
+fn sound_clip(c: Clip, media: u64) -> bool {
+    c.id > 0 && c.len > 0 && c.len < MOST_FRAMES && c.from >= 0 && c.from < MOST_FRAMES && c.at >= 0 && c.at < MOST_FRAMES
+        && c.media >= BLACK && c.media < media.to_i64() && c.gain >= 0 && c.gain <= 400 && c.join <= JOIN_WIPE && c.join_len >= 0 && c.join_len < MOST_FRAMES
+}
+
+/// Keys name folders that get deleted, so a project file must not be able to point elsewhere.
+pub fn plain_key(k: str) -> bool {
+    if k.len() != 16 { return false }
+    for i in 0..k.len() { let b = k.byte(i); if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false } }
+    true
+}
+
+@overflow(wrap)
+pub fn key_of(s: str) -> str {
+    let h: u64 = 14695981039346656037
+    for i in 0..s.len() { h = (h ^ s.byte(i).to_u64()) * 1099511628211 }
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    for i in 0..16u64 { out.push_byte(hex.byte((h >> (60 - i * 4)) & 15)) }
+    out.to_str() ?? "0000000000000000"
+}
+
+pub fn file_name(path: str) -> str {
+    let cut: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' || path.byte(i) == '\\' { cut = i + 1 } }
+    path[cut..path.len()].clone()
+}
+pub fn stem(name: str) -> str {
+    let cut = name.len()
+    for i in 1..std.num.max(name.len(), 1) { if name.byte(i) == '.' { cut = i } }
+    name[0..cut].clone()
+}
+
+// ---- time ----
+
+pub fn Project.samples(p: Project, frames: i64) -> i64 { frames * RATE * p.den / p.num }
+/// The frame that is on screen at a moment of the sound.
+pub fn Project.frame_at(p: Project, sample: i64) -> i64 { sample * p.num / (RATE * p.den) }
+pub fn Project.frames_for(p: Project, samples: i64) -> i64 { (samples * p.num + RATE * p.den - 1) / (RATE * p.den) }
+pub fn Project.fps(p: Project) -> f64 { p.num.to_f64() / p.den.to_f64() }
+
+fn pad(n: i64, width: u64) -> str {
+    let s = "$n"
+    while s.len() < width { s = "0$s" }
+    s
+}
+/// Microseconds as "12.345678".
+fn seconds(us: i64) -> str { "${us / 1000000}.${pad(us % 1000000, 6)}" }
+fn Project.time(p: Project, frames: i64) -> str { seconds(frames * p.den * 1000000 / p.num) }
+
+/// "1:02:03.04", with the frame number last.
+pub fn Project.clock(p: Project, frame: i64) -> str {
+    let round = std.num.max((p.num + p.den / 2) / p.den, 1)
+    let s = frame / round
+    let tail = "${pad(s / 60 % 60, 2)}:${pad(s % 60, 2)}.${pad(frame % round, 2)}"
+    if s >= 3600 { "${s / 3600}:$tail" } else { tail }
+}
+
+// ---- finding out what a file is ----
+
+@derive(Copy, Eq, Show)
+pub struct Probe { video: bool = false, audio: bool = false, w: i64 = 0, h: i64 = 0, num: i64 = 30, den: i64 = 1, ms: i64 = 0, hdr: bool = false }
+
+fn after(s: str, mark: str) -> Option<str> { try { let i = s.find(mark)?; .Some(s[i + mark.len()..s.len()].clone()) } catch { _ => .None } }
+
+/// The number that `s` starts with, or -1.
+fn lead(s: str) -> i64 {
+    let n: i64 = -1
+    for i in 0..std.num.min(s.len(), 9) {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { break }
+        n = std.num.max(n, 0) * 10 + (b - '0').to_i64()
+    }
+    n
+}
+
+/// Common frame rates as exact fractions. Anything odd becomes a whole number from 10 to 60.
+pub fn rate_of(fps: f64) -> (i64, i64) {
+    for r in [24i64, 30, 60] {
+        if std.f64.abs(fps - r.to_f64() * 1000.0 / 1001.0) < 0.012 { return (r * 1000, 1001) }
+    }
+    (std.num.clamp(std.f64.round(fps).to_i64(), 10, 60), 1)
+}
+
+/// Reads what `ffmpeg -i` says about a file.
+pub fn Probe.read(text: str) -> Probe {
+    let p = Probe {}
+    for line in text.lines() {
+        if after(line, "Duration: ") is .Some(d) {
+            let part = d.split(":")
+            if part.len() >= 3 && lead(part[0]) >= 0 {
+                let s = part[2].split(",")[0].split(".")
+                p.ms = (lead(part[0]) * 3600 + lead(part[1]) * 60 + lead(s[0])) * 1000 + (if s.len() > 1 { std.num.max(lead(s[1]), 0) * 10 } else { 0 })
+            }
+        }
+        if after(line, "rotation of ") is .Some(r) {
+            let turn = lead(if r.starts_with("-") { r[1..r.len()].clone() } else { r.clone() })
+            if turn == 90 || turn == 270 || turn == 89 || turn == 269 { let w = p.w; p.w = p.h; p.h = w }
+        }
+        if !line.contains("Stream #") { continue }
+        if line.contains(" Audio: ") { p.audio = true }
+        if !line.contains(" Video: ") || line.contains("(attached pic)") || p.video { continue }
+        p.hdr = line.contains("smpte2084") || line.contains("arib-std-b67")
+        let fps: f64 = 0.0
+        for raw in (after(line, " Video: ") ?? "").split(",") {
+            let part = raw.trim()
+            let x = part.split(" ")[0].split("x")
+            if p.w == 0 && x.len() == 2 && lead(x[0]) > 1 && lead(x[1]) > 1 { p.w = lead(x[0]); p.h = lead(x[1]) }
+            if after(part, "SAR ") is .Some(sar) {
+                let q = sar.split(":")
+                if q.len() > 1 && lead(q[0]) > 0 && lead(q[1]) > 0 { p.w = p.w * lead(q[0]) / lead(q[1]) }
+            }
+            if part.ends_with(" fps") || (fps == 0.0 && part.ends_with(" tbr")) { fps = std.num.parse_f64(part.split(" ")[0]) ?? fps }
+        }
+        if p.w < 2 || p.h < 2 { continue }
+        let (num, den) = rate_of(if fps <= 0.0 { 30.0 } else { fps })
+        p.num = num
+        p.den = den
+        p.video = true
+    }
+    p
+}
+
+fn even(n: i64) -> i64 { std.num.max(n / 2 * 2, 2) }
+
+/// The size of the preview: the picture made to fit into 960 by 540.
+pub fn view_size(w: i64, h: i64) -> (i64, i64) {
+    if w <= 0 || h <= 0 { return (960, 540) }
+    if w * 540 > h * 960 { (960, even(h * 960 / w)) } else { (even(w * 540 / h), 540) }
+}
+
+/// Pictures without motion. They become five seconds of video.
+pub fn is_still(path: str) -> bool {
+    let p = std.text.lower(path)
+    p.ends_with(".png") || p.ends_with(".jpg") || p.ends_with(".jpeg") || p.ends_with(".bmp")
+}
+
+fn list(s: [str]) -> Vec<str> { let out: Vec<str> = []; for x in s { out.push(x.clone()) }; out }
+fn extend(mut to: Vec<str>, more: [str]) { for x in more { to.push(x.clone()) } }
+
+pub fn probe_args(ffmpeg: str, path: str) -> Vec<str> { ["${ffmpeg}", "-hide_banner", "-nostdin", "-i", "${path}"] }
+
+/// The commands that convert a file for editing, run inside its new folder. Each makes one file:
+/// ffmpeg can wait for itself forever when it has to make several at once. `frames` is how much of
+/// the work each one is, out of 100.
+pub fn Project.convert_steps(p: Project, ffmpeg: str, path: str, info: Probe) -> Vec<Command> {
+    let steps: Vec<Command> = []
+    let start = [ffmpeg.clone(), "-hide_banner", "-nostdin", "-y", "-loglevel", "warning", "-progress", "progress.txt", "-stats_period", "0.25"]
+    if info.video {
+        let a = list(start)
+        if is_still(path) { extend(mut a, ["-loop", "1", "-t", "5"]) }
+        // Phones record HDR; this brings it into the range that ordinary video has.
+        let tone = if info.hdr { "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p," } else { "" }
+        extend(mut a, [
+            "-i", path.clone(), "-map", "0:V:0", "-an", "-sn",
+            "-vf", "yadif=deint=interlaced,fps=${p.num}/${p.den}:start_time=0,${tone}scale=w=trunc(iw*sar/2)*2:h=trunc(ih/2)*2:out_color_matrix=bt709:out_range=tv,format=yuv420p,setsar=1",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-g", "15", "-bf", "0",
+            "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv", "edit.mkv",
+        ])
+        steps.push(Command { args: move a, frames: 70 })
+        let (vw, vh) = view_size(p.w, p.h)
+        let b = list(start)
+        extend(mut b, [
+            "-i", "edit.mkv", "-map", "0:v:0", "-fps_mode", "passthrough",
+            "-vf", "scale=$vw:$vh:force_original_aspect_ratio=decrease:force_divisible_by=2:out_color_matrix=bt601:out_range=pc,format=yuvj420p,setsar=1",
+            "-c:v", "mjpeg", "-q:v", "5", "-stats_enc_post:v", "view.txt", "-stats_enc_post_fmt:v", "{size}", "-f", "mjpeg", "view.mjpg",
+        ])
+        steps.push(Command { args: move b, frames: 25 })
+    }
+    if info.audio {
+        let c = list(start)
+        extend(mut c, ["-i", path.clone(), "-map", "0:a:0", "-vn", "-sn", "-af", "aresample=48000:async=1:first_pts=0", "-ac", "2", "-ar", "48000", "-f", "s16le", "sound.pcm"])
+        steps.push(Command { args: move c, frames: 5 })
+    }
+    steps
+}
+
+/// How far ffmpeg is, in microseconds, from the file it reports to.
+pub fn progress_us(text: str) -> i64 {
+    let us: i64 = 0
+    for line in text.lines() { if after(line, "out_time_us=") is .Some(n) { us = std.num.max(std.num.parse_i64(n.trim()) ?? us, us) } }
+    us
+}
+
+// ---- export ----
+
+pub const PER_PART: u64 = 12
+
+/// One command, and how many frames it makes.
+@derive(Eq, Show)
+pub struct Command { args: Vec<str>, frames: i64 }
+
+pub fn sound_only(out: str) -> bool { let o = std.text.lower(out); o.ends_with(".mp3") || o.ends_with(".wav") }
+
+/// The input and filter for `len` frames from `from`, as [`label`]. Frames from outside the media
+/// repeat its first or last one, like in the preview.
+fn Project.source(p: Project, mut a: Vec<str>, mut graph: Vec<str>, mut inputs: u64, label: str, media: i64, from: i64, len: i64) {
+    let rate = "${p.num}/${p.den}"
+    let gone = media == BLACK || !p.media[media.to_u64()].video || p.media[media.to_u64()].frames < 1
+    if gone {
+        graph.push("color=black:s=${p.w}x${p.h}:r=$rate,trim=end_frame=$len,format=yuv420p,setsar=1,settb=${p.den}/${p.num},setpts=N[$label]")
+        return
+    }
+    let m = p.media[media.to_u64()]
+    let first = std.num.clamp(from, 0, m.frames - 1)
+    let before = std.num.clamp(-from, 0, len - 1)
+    let have = std.num.clamp(m.frames - first, 1, len - before)
+    // Half a frame early, so that rounding can't skip the first one.
+    let at = std.num.max((first * 2 - 1) * p.den * 500000 / p.num, 0)
+    extend(mut a, ["-ss", seconds(at), "-t", p.time(have + 2), "-i", "${m.key}/edit.mkv"])
+    let hold = if have < len { ",tpad=start=$before:stop=${len - before - have}:start_mode=clone:stop_mode=clone" } else { "" }
+    graph.push("[$inputs:v]trim=end_frame=$have,settb=${p.den}/${p.num},setpts=N,fps=$rate,scale=${p.w}:${p.h}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${p.w}:${p.h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p$hold[$label]")
+    inputs += 1
+}
+
+/// Every command of an export, in order. They run in the folder that holds the converted media; the
+/// mixed sound is in `export/sound.pcm` by then. The picture is made in parts, so that a long edit
+/// doesn't open hundreds of files at once.
+pub fn Project.export_steps(p: Project, ffmpeg: str, out: str) -> Vec<Command> {
+    let total = p.edit.total()
+    let steps: Vec<Command> = []
+    let start = [ffmpeg.clone(), "-hide_banner", "-nostdin", "-y", "-loglevel", "warning", "-progress", "export/progress.txt", "-stats_period", "0.25"]
+    let sound = ["-f", "s16le", "-ar", "48000", "-ac", "2", "-i", "export/sound.pcm"]
+    if sound_only(out) {
+        let a = list(start)
+        extend(mut a, sound)
+        if std.text.lower(out).ends_with(".mp3") { extend(mut a, ["-c:a", "libmp3lame", "-b:a", "320k"]) } else { extend(mut a, ["-c:a", "pcm_s16le"]) }
+        a.push(out.clone())
+        steps.push(Command { args: move a, frames: total })
+        return steps
+    }
+    let pieces = p.edit.pieces()
+    let have = p.edit.video_len()
+    if have < total { pieces.push(Piece { at: have, len: total - have, a: BLACK, a_from: 0 }) }
+    let at: u64 = 0
+    while at < pieces.len() {
+        let end = std.num.min(at + PER_PART, pieces.len())
+        let a = list(start)
+        let graph: Vec<str> = []
+        let inputs: u64 = 0
+        let frames: i64 = 0
+        let joined = ""
+        for i in at..end {
+            let c = pieces[i]
+            frames += c.len
+            joined.push("[p$i]")
+            if c.join == JOIN_NONE { p.source(mut a, mut graph, mut inputs, "p$i", c.a, c.a_from, c.len); continue }
+            p.source(mut a, mut graph, mut inputs, "a$i", c.a, c.a_from, c.len)
+            p.source(mut a, mut graph, mut inputs, "b$i", c.b, c.b_from, c.len)
+            let how = if c.join == JOIN_DIP { "fadeblack" } else if c.join == JOIN_WIPE { "wipeleft" } else { "fade" }
+            graph.push("[a$i][b$i]xfade=transition=$how:duration=${p.time(c.len)}:offset=0[p$i]")
+        }
+        // Counted anew, because rounded times could make two frames fall together, and one get lost.
+        graph.push("${joined}concat=n=${end - at}:v=1:a=0,settb=${p.den}/${p.num},setpts=N,fps=${p.num}/${p.den}[v]")
+        extend(mut a, ["-filter_complex", std.text.join(graph, ";"), "-map", "[v]", "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv", "export/part${steps.len()}.mp4"])
+        steps.push(Command { args: move a, frames })
+        at = end
+    }
+    let a = list(start)
+    extend(mut a, ["-f", "concat", "-safe", "0", "-i", "export/parts.txt"])
+    extend(mut a, sound)
+    extend(mut a, ["-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart", out.clone()])
+    steps.push(Command { args: move a, frames: total / 10 + 1 })
+    steps
+}
+
+/// The list that ffmpeg joins the parts by.
+pub fn parts_list(steps: u64) -> str {
+    let s = ""
+    for i in 0..steps - 1 { s.push("file 'part$i.mp4'\n") }
+    s
+}

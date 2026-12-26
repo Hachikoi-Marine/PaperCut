@@ -1,0 +1,99 @@
+namespace papercut
+
+const PHONE: str = "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'x.mov':
+  Duration: 00:01:06.51, start: 0.000000, bitrate: 3174 kb/s
+  Stream #0:0[0x1](und): Video: hevc (Main 10) (hvc1 / 0x31637668), yuv420p10le(tv, bt2020nc/bt2020/arib-std-b67, progressive), 1920x1080, 8000 kb/s, 29.97 fps, 29.97 tbr, 600 tbn (default)
+      Display Matrix: rotation of -90.00 degrees
+  Stream #0:1[0x2](und): Audio: aac (LC) (mp4a / 0x6134706D), 44100 Hz, mono, fltp, 68 kb/s (default)"
+
+test "a phone video is read right" {
+    assert Probe.read(PHONE) == Probe { video: true, audio: true, w: 1080, h: 1920, num: 30000, den: 1001, ms: 66510, hdr: true }
+}
+
+test "webm, old camcorders and music with a cover" {
+    let webm = Probe.read("  Stream #0:0: Video: vp8, yuv420p(tv, bt470bg/unknown/unknown, progressive), 640x480, SAR 1:1 DAR 4:3, 25 fps, 25 tbr, 1k tbn")
+    assert webm == Probe { video: true, w: 640, h: 480, num: 25 }
+    let dv = Probe.read("  Stream #0:0: Video: mpeg2video (Main), yuv420p(tv, top first), 720x576 [SAR 16:15 DAR 4:3], 25 fps, 25 tbr, 90k tbn")
+    assert dv.w == 768 && dv.h == 576
+    let song = Probe.read("  Stream #0:0: Audio: mp3, 44100 Hz\n  Stream #0:1: Video: mjpeg, yuvj420p, 500x500, 90k tbr (attached pic)")
+    assert song.audio && !song.video
+    assert Probe.read("nonsense") == Probe {}
+}
+
+test "frame rates" {
+    assert rate_of(23.98) == (24000, 1001)
+    assert rate_of(24.0) == (24, 1)
+    assert rate_of(59.94) == (60000, 1001)
+    assert rate_of(144.0) == (60, 1)
+    assert rate_of(1.0) == (10, 1)
+}
+
+test "times" {
+    let p = Project { num: 30000, den: 1001 }
+    assert p.samples(30000) == 1001 * RATE
+    for f in 0..2000i64 { assert p.frame_at(p.samples(f) + 1) == f }
+    assert p.clock(30 * 61 + 7) == "01:01.07"
+    assert seconds(1500000) == "1.500000"
+    assert view_size(1920, 1080) == (960, 540) && view_size(1080, 1920) == (302, 540)
+}
+
+fn two() -> Project {
+    let p = Project { w: 1920, h: 1080, media: [
+        Media { path: "a", name: "a", key: "00000000000000aa", frames: 100, video: true, audio: true },
+        Media { path: "b", name: "b", key: "00000000000000bb", frames: 100, video: true },
+    ] }
+    let _ = p.edit.add_video(0, 100)
+    let _ = p.edit.add_video(1, 100)
+    p
+}
+
+test "projects survive the trip to text, and bad ones are refused" {
+    let p = two()
+    assert Project.parse(p.text()) == .Some(p.clone())
+    assert Project.parse("{ nope") is .None
+    assert Project.parse(p.text().replace("00000000000000aa", "../../documents")) is .None
+    assert Project.parse(p.text().replace("\"media\": 1", "\"media\": 7")) is .None
+    assert plain_key(key_of("anything"))
+}
+
+test "an export makes every frame once" {
+    let p = two()
+    p.edit.video[1].join = JOIN_FADE
+    p.edit.video[1].join_len = 20
+    let steps = p.export_steps("ffmpeg", "out.mp4")
+    assert steps.len() == 2 && steps[0].frames == 200
+    let line = std.text.join(steps[0].args, " ")
+    assert line.contains("xfade=transition=fade:duration=0.666666:offset=0")
+    // Ten frames before the second clip begins, its first one is held.
+    assert line.contains("tpad=start=10:stop=0")
+    assert line.contains("tpad=start=0:stop=9") || line.contains("tpad=start=0:stop=10")
+    for _ in 0..40u64 { let _ = p.edit.add_video(0, 10) }
+    let n: i64 = 0
+    let many = p.export_steps("ffmpeg", "out.mp4")
+    for i in 0..many.len() - 1 { n += many[i].frames }
+    assert n == p.edit.total() && many.len() > 3
+    assert parts_list(many.len()).lines().len() >= many.len() - 1
+}
+
+test "sound alone skips the picture" {
+    let p = two()
+    let steps = p.export_steps("ffmpeg", "Song.MP3")
+    assert steps.len() == 1 && !std.text.join(steps[0].args, " ").contains("libx264")
+}
+
+test "progress" {
+    assert progress_us("out_time_us=N/A\nout_time_us=100\nprogress=continue\nout_time_us=2500\n") == 2500
+}
+
+test "names" {
+    assert file_name("C:\\a b\\c.mov") == "c.mov" && file_name("/x/y") == "y"
+    assert stem("my.holiday.mov") == "my.holiday" && stem(".hidden") == ".hidden"
+}
+
+test "every conversion step makes one file" {
+    let p = Project { w: 1920, h: 1080 }
+    let steps = p.convert_steps("ffmpeg", "in.mov", Probe.read(PHONE))
+    assert steps.len() == 3
+    for c in steps { let n: u64 = 0; for a in c.args { if a == "-map" { n += 1 } }; assert n == 1 }
+    assert std.text.join(steps[0].args, " ").contains("tonemap")
+}

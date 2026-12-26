@@ -1,0 +1,554 @@
+/// The window: the picture on top, what can be done in the middle, the timeline below.
+namespace papercut
+
+pub struct State {
+    project: Project = Project {}
+    /// Where the project was saved, and whether that copy is up to date.
+    file: str = ""
+    saved: bool = true
+    past: Vec<Edit> = []
+    future: Vec<Edit> = []
+    /// The chosen clip, or 0.
+    sel: u64 = 0
+    head: i64 = 0
+    range: Option<(i64, i64)> = .None
+    scrap: Option<Scrap> = .None
+    playing: bool = false
+    /// The timeline shows `zoom` points for each second, from second `left`.
+    zoom: f32 = 60.0
+    left: f64 = 0.0
+    /// Follow what is added until the first zoom by hand.
+    fit: bool = true
+    zoom_all: bool = false
+    lanes_w: f32 = 800.0
+    drag: Drag = .None
+    drag_x: f32 = 0.0
+    moved: bool = false
+    base: Edit = Edit {}
+    // Worked out from the edit by refresh().
+    pieces: Vec<Piece> = []
+    total: i64 = 0
+    stale: bool = true
+    // Work in the background.
+    queue: Vec<Want> = []
+    job: Option<Job> = .None
+    percent: i64 = 0
+    asking: Option<i32> = .None
+    note: str = ""
+    bad: bool = false
+    exported: str = ""
+    /// What a "you haven't saved" question is about: 1 new, 2 open.
+    confirm: u8 = 0
+    help: bool = false
+    settings: Settings = Settings {}
+    home: str = ""
+    ffmpeg: str = ""
+    picture: ui.ImageId = ui.ImageId.none()
+    pic_w: i64 = 960
+    pic_h: i64 = 540
+    update: u32 = 0
+}
+
+pub enum Msg {
+    Import, New, Open, Save, SaveAs, Export, Undo, Redo
+    Play, Step(i64), Home, End
+    Split, Cut, Copy, Paste, Delete, Separate, Mute, Gain(i64)
+    Join(u8), JoinLen(i64)
+    MarkIn, MarkOut, Unmark
+    AddTrack, DropTrack(u64), MuteTrack(u64)
+    Touch(Touch), Slide(f32), ZoomAt(f32, f32), ZoomAll
+    Cancel, CleanUp, Reveal, Help, Sure, Back, Update, Tick
+}
+
+/// Remembers the edit as it is, for Undo.
+pub fn remember(mut s: State) {
+    s.past.push(s.project.edit.clone())
+    if s.past.len() > 200 { s.past = s.past.slice(1, s.past.len()) }
+    s.future = []
+    s.saved = false
+}
+
+pub fn seek(mut s: State, frame: i64) needs { Cut } {
+    s.head = std.num.clamp(frame, 0, s.total)
+    if s.playing { Cut.play(s.project.samples(s.head)) }
+}
+
+fn pause(mut s: State) needs { Cut } { if s.playing { s.playing = false; Cut.stop() } }
+
+fn show_head(mut s: State) {
+    let x = x_of(s, s.head)
+    if x < 0.0 || x > s.lanes_w - 10.0 { s.left = std.num.max(s.head.to_f64() / s.project.fps() - (if s.playing { 0.0 } else { s.lanes_w.to_f64() / s.zoom.to_f64() / 2.0 }), 0.0) }
+}
+
+fn fit_all(mut s: State) {
+    s.left = 0.0
+    let secs = std.num.max((s.total.to_f64() / s.project.fps()).to_f32(), 2.0)
+    s.zoom = std.num.clamp((s.lanes_w - 40.0) / secs, 0.05, 400.0)
+}
+
+fn chosen(s: State) -> Option<Clip> { s.project.edit.clip(s.sel) }
+fn chosen_video(s: State) -> bool { if s.project.edit.find(s.sel) is .Some(p) { p.track == 0 } else { false } }
+
+fn copy_now(mut s: State) -> bool {
+    let got: Option<Scrap> = if s.range is .Some(r) { .Some(s.project.edit.copy_range(r.0, std.num.min(r.1, s.total))) } else { s.project.edit.copy_clip(s.sel) }
+    if got is .None { warn(mut s, "Choose a clip first, or mark a section by dragging with Shift held."); return false }
+    s.scrap = move got
+    true
+}
+
+fn delete_now(mut s: State) needs { Cut } {
+    if s.range is .Some(r) {
+        remember(mut s)
+        s.project.edit.remove_range(r.0, std.num.min(r.1, s.total))
+        s.range = .None
+        refresh(mut s)
+        seek(mut s, r.0)
+    } else if s.project.edit.find(s.sel) is .Some(_) {
+        remember(mut s)
+        s.project.edit.remove(s.sel)
+        s.sel = 0
+        refresh(mut s)
+        seek(mut s, s.head)
+    }
+}
+
+fn ask(mut s: State, kind: i32, name: str) needs { Cut } { if s.asking is .None && Cut.ask(kind, raw(name)) != 0 { s.asking = .Some(kind) } }
+
+fn start_new(mut s: State) needs { std.sys.Fs, Cut } {
+    cancel(mut s)
+    use_project(mut s, Project {}, "")
+    s.fit = true
+    keep(mut s)
+}
+
+fn edited(mut s: State) needs { std.sys.Fs, Cut } { if s.bad { s.note = ""; s.bad = false }; refresh(mut s); seek(mut s, s.head); keep(mut s) }
+
+fn on(mut s: State, move msg: Msg) needs { std.sys.Fs, Cut, Win, std.Unsafe } {
+    match move msg {
+        .Import => ask(mut s, ASK_IMPORT, "")
+        .New => if s.saved || s.total == 0 { start_new(mut s) } else { s.confirm = 1 }
+        .Open => if s.saved || s.total == 0 { ask(mut s, ASK_OPEN, "") } else { s.confirm = 2 }
+        .Sure => { let what = s.confirm; s.confirm = 0; if what == 1 { start_new(mut s) } else { ask(mut s, ASK_OPEN, "") } }
+        .Back => { s.confirm = 0; if s.help { s.help = false; if s.settings.tips { s.settings.tips = false; let _ = save_settings(s.settings) } } }
+        .Save => if s.file.is_empty() { ask(mut s, ASK_SAVE, "My edit.papercut") } else { let f = s.file.clone(); save_as(mut s, f) }
+        .SaveAs => { let n = if s.file.is_empty() { "My edit.papercut" } else { file_name(s.file) }; ask(mut s, ASK_SAVE, n) }
+        .Export => { let n = if s.file.is_empty() { "My edit" } else { stem(file_name(s.file)) }; if s.total > 0 { ask(mut s, ASK_EXPORT, n) } }
+        .Undo => if s.past.len() > 0 {
+            s.future.push(s.project.edit.clone())
+            s.project.edit = s.past[s.past.len() - 1].clone()
+            s.past.truncate(s.past.len() - 1)
+            s.saved = false
+            edited(mut s)
+        }
+        .Redo => if s.future.len() > 0 {
+            s.past.push(s.project.edit.clone())
+            s.project.edit = s.future[s.future.len() - 1].clone()
+            s.future.truncate(s.future.len() - 1)
+            s.saved = false
+            edited(mut s)
+        }
+        .Play => if s.playing { pause(mut s) } else if s.total > 0 {
+            if s.head >= s.total { s.head = 0 }
+            s.playing = true
+            Cut.play(s.project.samples(s.head))
+        }
+        .Tick => {}
+        .Step(n) => { pause(mut s); let to = s.head + n; seek(mut s, to); show_head(mut s) }
+        .Home => { seek(mut s, 0); show_head(mut s) }
+        .End => { pause(mut s); let to = s.total; seek(mut s, to); show_head(mut s) }
+        .Split => {
+            let before = s.project.edit.clone()
+            s.project.edit.split(s.head, s.sel)
+            if s.project.edit != before { s.past.push(move before); s.future = []; s.saved = false; edited(mut s) }
+        }
+        .Copy => if copy_now(mut s) { say(mut s, "Copied") }
+        .Cut => if copy_now(mut s) { delete_now(mut s); keep(mut s) }
+        .Paste => if s.scrap is .Some(c) {
+            let c = c.clone()
+            remember(mut s)
+            s.sel = s.project.edit.paste(c, s.head)
+            s.range = .None
+            edited(mut s)
+        }
+        .Delete => { delete_now(mut s); keep(mut s) }
+        .Separate => {
+            let before = s.project.edit.clone()
+            let silent = if chosen(s) is .Some(c) { c.media >= 0 && !s.project.media[c.media.to_u64()].audio } else { false }
+            if silent { warn(mut s, "This video has no sound."); return }
+            let id = s.project.edit.separate(s.sel)
+            if id != 0 { s.past.push(move before); s.future = []; s.saved = false; s.sel = id; edited(mut s) }
+        }
+        .Mute => if chosen(s) is .Some(c) { remember(mut s); s.project.edit.put(Clip { mute: !c.mute, ..c }); edited(mut s) }
+        .Gain(by) => if chosen(s) is .Some(c) { remember(mut s); s.project.edit.put(Clip { gain: std.num.clamp(c.gain + by, 0, 400), ..c }); edited(mut s) }
+        .Join(kind) => if chosen(s) is .Some(c) {
+            remember(mut s)
+            let len = if c.join_len > 0 { c.join_len } else { s.project.fps().to_i64() }
+            s.project.edit.put(Clip { join: kind, join_len: len, ..c })
+            edited(mut s)
+        }
+        .JoinLen(by) => if chosen(s) is .Some(c) {
+            remember(mut s)
+            let quarter = std.num.max((s.project.fps() / 4.0).to_i64(), 1)
+            s.project.edit.put(Clip { join_len: std.num.clamp(c.join_len + by * quarter, quarter, quarter * 40), ..c })
+            edited(mut s)
+        }
+        .MarkIn => { let end = if s.range is .Some(r) { r.1 } else { s.total }; s.range = if s.head < end { Option<(i64, i64)>.Some((s.head, end)) } else { .None } }
+        .MarkOut => { let start = if s.range is .Some(r) { r.0 } else { 0i64 }; s.range = if s.head > start { Option<(i64, i64)>.Some((start, s.head)) } else { .None } }
+        .Unmark => { s.range = .None; s.sel = 0; s.confirm = 0; s.help = false }
+        .AddTrack => if s.project.edit.audio.len() < 12 { remember(mut s); s.project.edit.audio.push(Track {}); edited(mut s) }
+        .DropTrack(i) => if i < s.project.edit.audio.len() && s.project.edit.audio.len() > 1 && s.project.edit.audio[i].clips.len() == 0 {
+            remember(mut s)
+            let kept: Vec<Track> = []
+            for t in 0..s.project.edit.audio.len() { if t != i { kept.push(s.project.edit.audio[t].clone()) } }
+            s.project.edit.audio = move kept
+            edited(mut s)
+        }
+        .MuteTrack(i) => if i < s.project.edit.audio.len() { remember(mut s); s.project.edit.audio[i].mute = !s.project.edit.audio[i].mute; edited(mut s) }
+        .Touch(t) => touch(mut s, t)
+        .Slide(by) => {
+            let most = std.num.max(s.total.to_f64() / s.project.fps() - 1.0, 0.0)
+            s.left = std.num.clamp(s.left + by.to_f64() / s.zoom.to_f64(), 0.0, most)
+        }
+        .ZoomAt(k, x) => {
+            s.fit = false
+            let at = s.left + x.to_f64() / s.zoom.to_f64()
+            s.zoom = std.num.clamp(s.zoom * k, 0.05, 1200.0)
+            s.left = std.num.max(at - x.to_f64() / s.zoom.to_f64(), 0.0)
+        }
+        .ZoomAll => { s.fit = true; fit_all(mut s) }
+        .Cancel => cancel(mut s)
+        .CleanUp => if s.job is .None { clean_up(mut s) }
+        .Reveal => if !s.exported.is_empty() { Cut.reveal(raw(s.exported)) }
+        .Help => { s.help = true }
+        .Update => run_self("--update")
+    }
+}
+
+/// Acts on the files picked in a dialog.
+fn answered(mut s: State, kind: i32, text: str) needs { std.sys.Fs, Cut } {
+    match kind {
+        ASK_IMPORT => for p in text.split("\n") { if !p.is_empty() { s.queue.push(Want { path: p.clone() }) } }
+        ASK_OPEN => { cancel(mut s); s.note = ""; open_file(mut s, text); s.zoom_all = true }
+        ASK_SAVE => save_as(mut s, if std.text.lower(text).ends_with(".papercut") { text.clone() } else { "$text.papercut" })
+        _ => begin_export(mut s, text)
+    }
+}
+
+// ---- drawing ----
+
+fn tool(mut v: ui.View<Msg>, key: str, text: str, live: bool, move msg: Msg) {
+    let st = ui.Style {
+        font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center), radius: 7.0, pad: ui.Insets.xy(10.0, 6.0), opacity: if live { 1.0 } else { 0.4 }
+        bg: .Some(rgb(0x1E1E22)), hover_bg: .Some(rgb(if live { 0x2A2A2F } else { 0x1E1E22 })), color: .Some(rgb(INK_RGB))
+    }
+    v.button_styled(key, text, v.style(st), move msg)
+}
+fn option(mut v: ui.View<Msg>, key: str, text: str, on: bool, move msg: Msg) {
+    v.button_styled(key, text, v.style(ui.Style {
+        font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center), radius: 6.0, pad: ui.Insets.xy(9.0, 5.0)
+        bg: .Some(rgb(if on { ACCENT_RGB } else { 0x1E1E22 })), hover_bg: .Some(rgb(if on { 0xEC5D5E } else { 0x2A2A2F })), color: .Some(rgb(INK_RGB))
+    }), move msg)
+}
+
+fn keys(mut v: ui.View<Msg>) {
+    let none = ui.Mods {}
+    v.key(.Space, none, .Play)
+    v.key(.Delete, none, .Delete)
+    v.key(.Backspace, none, .Delete)
+    v.key(.Escape, none, .Unmark)
+    v.key(.Left, none, .Step(-1))
+    v.key(.Right, none, .Step(1))
+    v.key(.Left, ui.Mods { shift: true }, .Step(-10))
+    v.key(.Right, ui.Mods { shift: true }, .Step(10))
+    v.key(.Home, none, .Home)
+    v.key(.End, none, .End)
+    v.key(.Char { ch: 's' }, none, .Split)
+    v.key(.Char { ch: 'i' }, none, .MarkIn)
+    v.key(.Char { ch: 'o' }, none, .MarkOut)
+    v.key(.Char { ch: 'a' }, none, .Separate)
+    v.key(.Char { ch: 'm' }, none, .Mute)
+    v.key(.Char { ch: 'f' }, none, .ZoomAll)
+    // Windows and Linux report Ctrl either as itself or as the command key.
+    for m in [ui.Mods { ctrl: true }, ui.Mods { cmd: true }] {
+        v.key(.Char { ch: 'x' }, m, .Cut)
+        v.key(.Char { ch: 'c' }, m, .Copy)
+        v.key(.Char { ch: 'v' }, m, .Paste)
+        v.key(.Char { ch: 'z' }, m, .Undo)
+        v.key(.Char { ch: 'y' }, m, .Redo)
+        v.key(.Char { ch: 's' }, m, .Save)
+        v.key(.Char { ch: 'o' }, m, .Open)
+        v.key(.Char { ch: 'i' }, m, .Import)
+        v.key(.Char { ch: 'e' }, m, .Export)
+        v.key(.Char { ch: 'z' }, ui.Mods { shift: true, ..m }, .Redo)
+        v.key(.Char { ch: 's' }, ui.Mods { shift: true, ..m }, .SaveAs)
+    }
+}
+
+fn busy_line(s: State) -> str {
+    if s.job is .Some(j) {
+        let more = if s.queue.len() > 0 { ", ${s.queue.len()} more to go" } else { "" }
+        return match j.stage {
+            .Probe => "Looking at ${file_name(j.want.path)}"
+            .Convert => "Preparing ${file_name(j.want.path)}: ${s.percent}%$more"
+            .Export => "Exporting ${file_name(j.out)}: ${s.percent}%"
+        }
+    }
+    ""
+}
+
+/// What can be done with the chosen clip.
+fn details(s: State, mut v: ui.View<Msg>) {
+    let muted = v.style(words(12.5, ui.FACE_REGULAR, MUTED_RGB))
+    v.row("details", ui.Box { h: .Fixed(40.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+        if s.range is .Some(r) {
+            v.text("sec", "Section ${s.project.clock(r.0)} to ${s.project.clock(r.1)}. Cut, copy and delete apply to all tracks.", muted)
+            option(mut v, "clear", "Clear", false, .Unmark)
+        } else if chosen(s) is .Some(c) {
+            if chosen_video(s) {
+                v.text("tr", "Transition in", muted)
+                option(mut v, "j0", "None", c.join == JOIN_NONE, .Join(JOIN_NONE))
+                option(mut v, "j1", "Fade", c.join == JOIN_FADE, .Join(JOIN_FADE))
+                option(mut v, "j2", "Through black", c.join == JOIN_DIP, .Join(JOIN_DIP))
+                option(mut v, "j3", "Wipe", c.join == JOIN_WIPE, .Join(JOIN_WIPE))
+                if c.join != JOIN_NONE {
+                    option(mut v, "shorter", "−", false, .JoinLen(-1))
+                    let ms = c.join_len * 1000 * s.project.den / s.project.num
+                    v.text("len", "${ms / 1000}.${pad(ms % 1000 / 10, 2)} s", muted)
+                    option(mut v, "longer", "+", false, .JoinLen(1))
+                }
+                v.space()
+            }
+            if c.media >= 0 && s.project.media[c.media.to_u64()].audio {
+                v.text("vol", "Volume", muted)
+                option(mut v, "down", "−", false, .Gain(-10))
+                v.text("gain", "${c.gain}%", muted)
+                option(mut v, "up", "+", false, .Gain(10))
+                option(mut v, "mute", "Mute", c.mute, .Mute)
+                if chosen_video(s) && !c.mute { option(mut v, "sep", "Separate audio", false, .Separate) }
+            }
+        } else {
+            v.text("hint", if s.total == 0 { "Import a video to start. Anything ffmpeg can read works." } else { "Click a clip to choose it. Drag its ends to trim. Hold Shift and drag to mark a section." }, muted)
+        }
+    }
+}
+
+const SHORTCUTS: str = "Space|Play or pause
+S|Split at the playhead
+Ctrl X, C, V|Cut, copy, paste
+Delete|Delete the clip or section
+Shift + drag|Mark a section on all tracks (or I and O)
+A|Separate the audio from a video
+M|Mute the clip
+Left, Right|One frame back or forward (Shift: ten)
+Ctrl + wheel|Zoom the timeline (F shows all of it)
+Ctrl Z, Y|Undo, redo"
+
+fn rate_text(p: Project) -> str {
+    let n = std.f64.round(p.fps() * 100.0).to_i64()
+    if n % 100 == 0 { "${n / 100}" } else { "${n / 100}.${pad(n % 100, 2)}" }
+}
+
+fn shortcut_rows(mut v: ui.View<Msg>) {
+    let key = v.style(words(12.5, ui.FACE_MEDIUM, INK_RGB))
+    let what = v.style(words(12.5, ui.FACE_REGULAR, MUTED_RGB))
+    let rows = SHORTCUTS.lines()
+    for i in 0..rows.len() {
+        let part = rows[i].split("|")
+        v.row_ix(i, ui.Box { gap: 10.0 }) { mut v =>
+            v.col("k", ui.Box { w: .Fixed(110.0) }) { mut v => v.text("k", part[0], key) }
+            v.text("d", part[1], what)
+        }
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) needs { Cut } {
+    let (vw, vh) = (v.width(), v.height())
+    let muted = v.style(words(12.5, ui.FACE_REGULAR, MUTED_RGB))
+    let tracks_h = std.num.min(lanes_height(s.project.edit.audio.len()), std.num.max(vh * 0.42, 150.0))
+    let room_h = std.num.max(vh - 50.0 - 46.0 - 40.0 - tracks_h - 34.0 - 16.0, 60.0)
+    let room_w = vw - 28.0
+    let (pw, ph) = (s.pic_w.to_f32(), s.pic_h.to_f32())
+    let k = std.num.min(room_w / pw, room_h / ph)
+    v.stack("all", ui.Box.fill()) { mut v =>
+        keys(mut v)
+        v.col("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(rgb(PAPER_RGB)) }) }) { mut v =>
+            v.row("top", ui.Box { h: .Fixed(50.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+                v.button_styled("import", "Import", v.style(pill(s.total == 0)), .Import)
+                tool(mut v, "new", "New", true, .New)
+                tool(mut v, "open", "Open", true, .Open)
+                tool(mut v, "save", "Save", s.total > 0, .Save)
+                v.space()
+                let name = if s.file.is_empty() { NAME } else { stem(file_name(s.file)) }
+                v.text("name", if s.saved || s.file.is_empty() { name } else { "$name (not saved)" }, v.style(words(13.0, ui.FACE_SEMIBOLD, INK_RGB)))
+                v.space()
+                if s.update != 0 { tool(mut v, "update", "Update to ${version_text(s.update)}", true, .Update) }
+                tool(mut v, "help", "Shortcuts", true, .Help)
+                v.button_styled("export", "Export", v.style(pill(s.total > 0)), .Export)
+            }
+            v.row("stage", ui.Box { h: .Fixed(room_h), align: .Center, justify: .Center }) { mut v =>
+                if s.picture.is_none() { v.rect("dark", ui.Box { w: .Fixed(pw * k), h: .Fixed(ph * k), style: v.style(ui.Style { bg: .Some(rgb(0x050506)) }) }) }
+                else { v.image("picture", ui.Size { w: pw * k, h: ph * k }, s.picture) }
+            }
+            v.spacer("air", .Fill, .Fixed(8.0))
+            v.row("tools", ui.Box { h: .Fixed(46.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+                v.button_box("play", if s.playing { "Pause" } else { "Play" }, .Fixed(70.0), .Hug, v.style(pill(s.total > 0)), .Play)
+                v.col("clock", ui.Box { w: .Fixed(150.0) }) { mut v => v.text("t", "${s.project.clock(s.head)} / ${s.project.clock(s.total)}", muted) }
+                let some = s.sel != 0 || s.range is .Some(_)
+                tool(mut v, "undo", "Undo", s.past.len() > 0, .Undo)
+                tool(mut v, "redo", "Redo", s.future.len() > 0, .Redo)
+                v.spacer("gap", .Fixed(8.0), .Fixed(1.0))
+                tool(mut v, "split", "Split", s.total > 0, .Split)
+                tool(mut v, "cut", "Cut", some, .Cut)
+                tool(mut v, "copy", "Copy", some, .Copy)
+                tool(mut v, "paste", "Paste", s.scrap is .Some(_), .Paste)
+                tool(mut v, "delete", "Delete", some, .Delete)
+                v.space()
+                tool(mut v, "out", "−", true, .ZoomAt(1.0 / 1.4, 0.0))
+                tool(mut v, "in", "+", true, .ZoomAt(1.4, 0.0))
+                tool(mut v, "all", "Fit", true, .ZoomAll)
+            }
+            details(s, mut v)
+            v.scroll("tracks", ui.Box { w: .Fill, h: .Fixed(tracks_h) }) { mut v => timeline(s, mut v, s.lanes_w) }
+            v.spacer("air2", .Fill, .Fixed(8.0))
+            v.row("foot", ui.Box { h: .Fixed(34.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+                let busy = busy_line(s)
+                if !busy.is_empty() {
+                    ui.kit.progress_bar(mut v, "bar", s.percent.to_f32() / 100.0, 120.0, .Dark)
+                    v.text("busy", busy, muted)
+                    option(mut v, "stop", "Cancel", false, .Cancel)
+                }
+                if !s.note.is_empty() { v.text("note", s.note, v.style(words(12.5, ui.FACE_REGULAR, if s.bad { 0xFF8589 } else { MUTED_RGB }))) }
+                if !s.exported.is_empty() { option(mut v, "show", "Show file", false, .Reveal) }
+                v.space()
+                if s.project.w > 0 { v.text("size", "${s.project.w} × ${s.project.h}, ${rate_text(s.project)} fps", muted) }
+                if s.job is .None { option(mut v, "clean", "Clean up", false, .CleanUp) }
+            }
+        }
+        ui.kit.dialog(mut v, "unsaved", s.confirm != 0, "This edit isn't saved", .Dark, Msg.Back, |mut v| {
+            v.text("lost", "It will be gone if you go on.", muted)
+            v.row("answer", ui.Box { gap: 8.0, align: .Center }, |mut v| {
+                v.space()
+                v.button_styled("no", "Go back", v.style(pill(false)), Msg.Back)
+                v.button_styled("yes", "Go on without saving", v.style(pill(true)), Msg.Sure)
+            })
+        })
+        ui.kit.dialog(mut v, "help", s.help, "Shortcuts", .Dark, Msg.Back, |mut v| {
+            shortcut_rows(mut v)
+            v.row("close", ui.Box { align: .Center }, |mut v| { v.space(); v.button_styled("ok", "Got it", v.style(pill(true)), Msg.Back) })
+        })
+    }
+}
+
+/// Draws the picture under the playhead into `into`.
+fn paint(s: State, mut into: Vec<u8>, w: i64, h: i64) -> bool needs { Cut } {
+    let p = Piece { at: s.head, len: 1, a: BLACK, a_from: 0 }
+    // The very end shows the last frame instead of nothing.
+    let f = if s.head >= s.total { std.num.max(s.total - 1, 0) } else { s.head }
+    for c in s.pieces { if f >= c.at && f < c.at + c.len { p = c; break } }
+    let k = f - p.at
+    Cut.compose(w.to_i32(), h.to_i32(), p.a.to_i32(), p.a_from + k, p.b.to_i32(), p.b_from + k, p.join.to_i32(), k.to_f32() / std.num.max(p.len, 1).to_f32(), mut into) != 0
+}
+
+/// Opens a project, or queues media to bring in.
+fn take_files(mut s: State, files: [str]) needs { std.sys.Fs, Cut } {
+    for f in files { if std.text.lower(f).ends_with(".papercut") { open_file(mut s, f) } else { s.queue.push(Want { path: f.clone() }) } }
+}
+
+/// Exports a project without a window, converting its media first when needed.
+pub fn run_render(project: str, out: str) -> u8 needs { std.sys.Fs, Cut, Win, std.Unsafe } {
+    let s = State { home: data_dir(), ffmpeg: ffmpeg_path() }
+    let .Some(p) = Project.parse(std.sys.Fs.read_text(project) ?? "") else { return 3 }
+    if !ready_ffmpeg(s.ffmpeg) { return 4 }
+    use_project(mut s, move p, project)
+    let asked = false
+    loop {
+        let _ = work(mut s)
+        if s.bad { report(s.note); return 1 }
+        if !s.exported.is_empty() { return 0 }
+        if s.job is .None && s.queue.len() == 0 {
+            if asked { return 1 }
+            asked = true
+            begin_export(mut s, out)
+            if s.job is .None { report(s.note); return 1 }
+        }
+        Win.sleep(20)
+    }
+}
+
+pub fn run_window(files: Vec<str>) -> u8 needs { std.sys.Fs, Cut, Win, ui.WindowHost, std.Unsafe } {
+    if other_window() { return 0 }
+    let s = State { settings: load_settings() ?? Settings {}, home: data_dir(), ffmpeg: ffmpeg_path() }
+    s.help = s.settings.tips
+    if !ready_ffmpeg(s.ffmpeg) { warn(mut s, "Couldn't unpack ffmpeg into ${s.home}. Is the disk full?") }
+    restore(mut s)
+    take_files(mut s, files)
+    s.zoom_all = s.total > 0
+    let title = named(NAME)
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    r.set_idle_wait_ms(100)
+    opened()
+    let pixels: Vec<u8> = []
+    let shown: i64 = -1
+    let first = true
+    let going = true
+    while going {
+        if check_update(mut s) { r.invalidate_all() }
+        if work(mut s) { r.invalidate_all() }
+        if s.asking is .Some(kind) {
+            let buf: Vec<u8> = []
+            for _ in 0..65536u64 { buf.push(0) }
+            let n = Cut.answer(mut buf)
+            if n >= 0 {
+                s.asking = .None
+                if n > 0 { let text = std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? ""; if !text.is_empty() { answered(mut s, kind, text) } }
+                r.invalidate_all()
+            }
+        }
+        if s.playing {
+            let at = s.project.frame_at(std.num.max(Cut.playhead(), 0))
+            if at >= s.total { pause(mut s); s.head = s.total; r.invalidate_all() }
+            else if at != s.head { s.head = at; show_head(mut s); r.invalidate_all() }
+        }
+        if s.zoom_all { s.zoom_all = false; fit_all(mut s); r.invalidate_all() }
+        if !first && (s.stale || shown != s.head) {
+            let (w, h) = view_size(s.project.w, s.project.h)
+            let need = (w * h * 4).to_u64()
+            if pixels.len() != need { pixels = []; for _ in 0..need { pixels.push(0) } }
+            if paint(s, mut pixels, w, h) {
+                let id = s.picture
+                let _ = r.with_window(ui.app.MAIN) { mut sh => id = sh.replace_image(id, pixels, w.to_u64(), h.to_u64()) }
+                s.picture = id
+                s.pic_w = w
+                s.pic_h = h
+            }
+            s.stale = false
+            shown = s.head
+            r.invalidate_all()
+        }
+        first = false
+        if r.window(ui.app.MAIN) is .Some(info) {
+            let w = std.num.max(info.w - HEADS - 14.0, 100.0)
+            if w != s.lanes_w { s.lanes_w = w; if s.fit { fit_all(mut s) }; r.invalidate_all() }
+        }
+        going = r.next(
+            mut s,
+            { s, mut sh =>
+                sh.window_with(ui.app.MAIN, title, ui.app.WindowSpec { kind: .Standard {
+                    initial_size: ui.app.Size { w: 1180.0, h: 760.0 }
+                    min: .Some(ui.app.Size { w: 900.0, h: 560.0 })
+                } })
+                if s.playing { sh.every("play", std.time.millis(8), Msg.Tick) }
+                else if !(s.job is .None) || s.queue.len() > 0 || !(s.asking is .None) { sh.every("work", std.time.millis(60), Msg.Tick) }
+            },
+            { _id, s, mut v => draw(s, mut v) },
+            { mut s, move msg, mut _cmds => on(mut s, move msg) },
+        )
+        if r.open_error_count() > 0 { complain("Couldn't open a window here. $NAME needs a graphics driver with Direct3D 12 or Vulkan."); return 1 }
+    }
+    pause(mut s)
+    cancel(mut s)
+    keep(mut s)
+    closed()
+    0
+}

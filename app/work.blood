@@ -1,0 +1,338 @@
+/// What happens in the background: bringing media in, exporting, and keeping the project on disk.
+/// ffmpeg does the heavy part as a separate program, one at a time, and `work` looks in on it.
+namespace papercut
+
+/// A file to bring in. `media` is its place in the project when it only has to be converted again.
+@derive(Eq)
+pub struct Want { path: str, media: i64 = -1 }
+
+pub enum Stage { Probe, Convert, Export }
+
+pub struct Job {
+    stage: Stage
+    proc: i32
+    want: Want = Want { path: "" }
+    info: Probe = Probe {}
+    key: str = ""
+    steps: Vec<Command> = []
+    step: u64 = 0
+    /// Frames done in earlier steps, and in all of them.
+    done: i64 = 0
+    all: i64 = 1
+    out: str = ""
+}
+
+@derive(std.Json)
+pub struct Session { project: Project = Project {}, file: str = "", saved: bool = true }
+
+fn media_dir(s: State) -> str { "${s.home}media" }
+fn key_dir(s: State, key: str) -> str { "${s.home}media/$key" }
+
+fn say(mut s: State, text: str) { s.note = text.clone(); s.bad = false; s.exported = "" }
+fn warn(mut s: State, text: str) { s.note = text.clone(); s.bad = true; s.exported = "" }
+
+/// Text that a program wrote. File names in it can be in any encoding, so other bytes become "?".
+fn read_loose(path: str) -> str needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return "" }
+    let b = std.bytes.Bytes.new()
+    for x in bytes { b.push_byte(if x < 128 { x } else { '?' }) }
+    b.to_str() ?? ""
+}
+
+fn last_line(text: str) -> str {
+    let last = ""
+    for l in text.lines() { if !l.trim().is_empty() { last = l.trim() } }
+    if last.len() > 160 { last[0..last.floor_char_boundary(160)].clone() } else { last }
+}
+
+/// Deletes one folder of converted files, and nothing that isn't ours.
+fn delete_media(dir: str) needs { Cut } {
+    for f in ["edit.mkv", "view.mjpg", "view.txt", "sound.pcm", "progress.txt", "log.txt", "ok"] { let _ = Cut.delete(raw("$dir/$f")) }
+    let _ = Cut.remove_dir(raw(dir))
+}
+
+fn clear_export(s: State, steps: u64) needs { Cut } {
+    let dir = "${media_dir(s)}/export"
+    for i in 0..steps { let _ = Cut.delete(raw("$dir/part$i.mp4")) }
+    for f in ["sound.pcm", "parts.txt", "progress.txt"] { let _ = Cut.delete(raw("$dir/$f")) }
+}
+
+fn launch(s: State, args: Vec<str>, cwd: str, log: str) -> i32 needs { Cut } { Cut.run(raw(std.text.join(args, SEP)), raw(cwd), raw(log)) }
+
+// ---- the project ----
+
+/// Works out again what to show and play. Call after every change to the edit.
+pub fn refresh(mut s: State) needs { Cut } {
+    s.pieces = s.project.edit.pieces()
+    s.total = s.project.edit.total()
+    Cut.mix_begin()
+    for c in s.project.edit.sounds() {
+        let at = s.project.samples(c.at)
+        Cut.mix_add(c.media.to_i32(), s.project.samples(c.from), at, s.project.samples(c.at + c.len) - at, c.g0.to_f32() / 100.0, c.g1.to_f32() / 100.0)
+    }
+    Cut.mix_commit()
+    s.stale = true
+}
+
+fn write_file(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Everything is kept in a session file after each change, so closing never loses work.
+pub fn keep(mut s: State) needs { std.sys.Fs } {
+    let text = std.json.encode<Session>(Session { project: s.project.clone(), file: s.file.clone(), saved: s.saved })
+    if !write_file("${s.home}session.papercut", text) { warn(mut s, "Couldn't save your work in ${s.home}") }
+}
+
+pub fn save_as(mut s: State, path: str) needs { std.sys.Fs } {
+    if !write_file(path, s.project.text()) { warn(mut s, "Couldn't save $path"); return }
+    s.file = path.clone()
+    s.saved = true
+    say(mut s, "Saved ${file_name(path)}")
+    keep(mut s)
+}
+
+/// Loads the converted files of a project and queues the ones that are missing.
+pub fn use_project(mut s: State, move p: Project, file: str) needs { Cut } {
+    Cut.stop()
+    Cut.unload()
+    s.playing = false
+    s.project = move p
+    s.file = file.clone()
+    s.saved = true
+    s.past = []
+    s.future = []
+    s.sel = 0
+    s.head = 0
+    s.left = 0.0
+    s.range = .None
+    s.queue = []
+    s.note = ""
+    for i in 0..s.project.media.len() {
+        let dir = key_dir(s, s.project.media[i].key)
+        if file_size("$dir/ok") < 0 || Cut.load(i.to_i32(), raw(dir)) == 0 {
+            s.queue.push(Want { path: s.project.media[i].path.clone(), media: i.to_i64() })
+        }
+    }
+    refresh(mut s)
+}
+
+pub fn open_file(mut s: State, path: str) needs { std.sys.Fs, Cut } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let .Some(p) = Project.parse(text) else { warn(mut s, "${file_name(path)} isn't a project that Paper Cut can open."); return }
+    use_project(mut s, move p, path)
+    keep(mut s)
+}
+
+pub fn restore(mut s: State) needs { std.sys.Fs, Cut } {
+    let text = std.sys.Fs.read_text("${s.home}session.papercut") ?? ""
+    if text.is_empty() { refresh(mut s); return }
+    let old = try { std.json.decode<Session>(text)? } catch { _ => { refresh(mut s); return } }
+    let .Some(p) = Project.parse(old.project.text()) else { refresh(mut s); return }
+    use_project(mut s, move p, old.file)
+    s.saved = old.saved
+}
+
+// ---- bringing media in ----
+
+fn short(path: str) -> str { file_name(path) }
+
+fn begin_probe(mut s: State, move w: Want) needs { std.sys.Fs, Cut } {
+    if file_size(w.path) < 0 { warn(mut s, "Can't find ${w.path}"); return }
+    let _ = std.sys.Fs.make_dir_all(media_dir(s)) ?? ()
+    let proc = launch(s, probe_args(s.ffmpeg, w.path), media_dir(s), "${media_dir(s)}/probe.txt")
+    if proc < 0 { warn(mut s, "ffmpeg didn't start. Install Paper Cut again."); return }
+    s.job = .Some(Job { stage: .Probe, proc, want: move w })
+}
+
+fn after_probe(mut s: State, move j: Job) needs { std.sys.Fs, Cut } {
+    let info = Probe.read(read_loose("${media_dir(s)}/probe.txt"))
+    let path = j.want.path.clone()
+    if !info.video && !info.audio { warn(mut s, "${short(path)} has no video or sound that can be read."); return }
+    let key = ""
+    if j.want.media >= 0 { key = s.project.media[j.want.media.to_u64()].key.clone() } else {
+        if info.video && s.project.w == 0 {
+            // The first video decides what the project looks like.
+            s.project.w = even(info.w)
+            s.project.h = even(info.h)
+            if s.project.edit.total() == 0 && s.past.len() == 0 && s.project.media.len() == 0 { s.project.num = info.num; s.project.den = info.den }
+        }
+        let (vw, vh) = view_size(s.project.w, s.project.h)
+        key = key_of("1|$path|${file_size(path)}|${Cut.stat(raw(path), 1)}|${s.project.num}/${s.project.den}|$vw|$vh")
+    }
+    if file_size("${key_dir(s, key)}/ok") >= 0 { finish_import(mut s, j.want, info, key); return }
+    let dir = "${key_dir(s, key)}.tmp"
+    delete_media(dir)
+    let _ = std.sys.Fs.make_dir_all(dir) ?? ()
+    let steps = s.project.convert_steps(s.ffmpeg, path, info)
+    let all: i64 = 0
+    for c in steps { all += c.frames }
+    let proc = launch(s, steps[0].args, dir, "$dir/log.txt")
+    if proc < 0 { warn(mut s, "Couldn't start converting ${short(path)}."); return }
+    s.job = .Some(Job { stage: .Convert, proc, info, key: move key, steps: move steps, all, ..j })
+}
+
+fn after_convert(mut s: State, move j: Job, ok: bool) needs { std.sys.Fs, Cut } {
+    let dir = key_dir(s, j.key)
+    if ok && j.step + 1 < j.steps.len() {
+        let done = j.done + j.steps[j.step].frames
+        let step = j.step + 1
+        let proc = launch(s, j.steps[step].args, "$dir.tmp", "$dir.tmp/log.txt")
+        if proc >= 0 { s.job = .Some(Job { proc, step, done, ..j }); return }
+    }
+    if !ok || j.step + 1 < j.steps.len() {
+        let why = last_line(read_loose("$dir.tmp/log.txt"))
+        delete_media("$dir.tmp")
+        warn(mut s, "Couldn't convert ${short(j.want.path)}. $why")
+        return
+    }
+    let _ = write_file("$dir.tmp/ok", "")
+    delete_media(dir)
+    if Cut.rename(raw("$dir.tmp"), raw(dir)) == 0 { delete_media("$dir.tmp"); warn(mut s, "Couldn't finish converting ${short(j.want.path)}."); return }
+    finish_import(mut s, j.want, j.info, j.key)
+}
+
+fn finish_import(mut s: State, w: Want, info: Probe, key: str) needs { std.sys.Fs, Cut } {
+    let ix = w.media
+    if ix < 0 { for i in 0..s.project.media.len() { if s.project.media[i].key == key { ix = i.to_i64() } } }
+    let fresh = ix < 0
+    if fresh { ix = s.project.media.len().to_i64() }
+    let got = Cut.load(ix.to_i32(), raw(key_dir(s, key)))
+    if got == 0 { warn(mut s, "${short(w.path)} turned out empty."); delete_media(key_dir(s, key)); return }
+    let video = got & 1 != 0
+    let frames = if video { Cut.frames(ix.to_i32()) } else { s.project.frames_for(Cut.samples(ix.to_i32())) }
+    if fresh { s.project.media.push(Media { path: w.path.clone(), name: file_name(w.path), key: key.clone(), frames, video, audio: got & 2 != 0 }) }
+    if w.media < 0 {
+        remember(mut s)
+        s.sel = if video { s.project.edit.add_video(ix, frames) } else { s.project.edit.add_audio(Clip { id: 0, media: ix, len: frames, at: s.head }, 0) }
+        if s.fit { s.zoom_all = true }
+        say(mut s, "Added ${short(w.path)}")
+    }
+    refresh(mut s)
+    keep(mut s)
+}
+
+// ---- export ----
+
+pub fn begin_export(mut s: State, path: str) needs { std.sys.Fs, Cut } {
+    if !(s.job is .None) { warn(mut s, "Wait until the current job is done."); return }
+    if s.total == 0 { return }
+    for m in s.project.media { if std.text.eq_ignore_ascii_case(m.path.replace("\\", "/"), path.replace("\\", "/")) { warn(mut s, "That would overwrite ${m.name}, which this project uses. Pick another name."); return } }
+    let low = std.text.lower(path)
+    let path = if low.ends_with(".mp4") || sound_only(path) { path.clone() } else { "$path.mp4" }
+    let p = s.project.clone()
+    if p.w == 0 { p.w = 1280; p.h = 720 }
+    let ext = path[path.len() - 4..path.len()].clone()
+    let steps = p.export_steps(s.ffmpeg, "${path[0..path.len() - 4]}.part$ext")
+    let dir = "${media_dir(s)}/export"
+    let _ = std.sys.Fs.make_dir_all(dir) ?? ()
+    let ready = Cut.mix_save(raw("$dir/sound.pcm"), p.samples(s.total)) != 0 && write_file("$dir/parts.txt", parts_list(steps.len()))
+    if !ready { warn(mut s, "Couldn't write the sound. Is the disk full?"); return }
+    let all: i64 = 0
+    for c in steps { all += c.frames }
+    let proc = launch(s, steps[0].args, media_dir(s), "$dir/log.txt")
+    if proc < 0 { warn(mut s, "ffmpeg didn't start."); return }
+    s.note = ""
+    s.job = .Some(Job { stage: .Export, proc, steps: move steps, all, out: move path })
+}
+
+fn part_name(path: str) -> str { "${path[0..path.len() - 4]}.part${path[path.len() - 4..path.len()]}" }
+
+fn after_step(mut s: State, move j: Job, ok: bool) needs { std.sys.Fs, Cut } {
+    let dir = "${media_dir(s)}/export"
+    if ok && j.step + 1 < j.steps.len() {
+        let done = j.done + j.steps[j.step].frames
+        let step = j.step + 1
+        let proc = launch(s, j.steps[step].args, media_dir(s), "$dir/log.txt")
+        if proc >= 0 { s.job = .Some(Job { proc, step, done, ..j }); return }
+    }
+    let good = ok && j.step + 1 == j.steps.len() && Cut.rename(raw(part_name(j.out)), raw(j.out)) != 0
+    let why = if ok { "" } else { last_line(read_loose("$dir/log.txt")) }
+    if !good { let _ = Cut.delete(raw(part_name(j.out))) }
+    clear_export(s, j.steps.len())
+    if good { say(mut s, "Exported ${file_name(j.out)}"); s.exported = j.out.clone() } else { warn(mut s, "The export failed. $why") }
+}
+
+// ---- looking in on it ----
+
+fn percent_of(s: State, j: Job) -> i64 needs { std.sys.Fs } {
+    match j.stage {
+        .Probe => 0
+        .Convert => {
+            let ms = std.num.max(if is_still(j.want.path) { 5000 } else { j.info.ms }, 1)
+            let part = std.num.min(progress_us(read_loose("${key_dir(s, j.key)}.tmp/progress.txt")) / 1000, ms)
+            (j.done + part * j.steps[j.step].frames / ms) * 100 / j.all
+        }
+        .Export => {
+            let now = progress_us(read_loose("${media_dir(s)}/export/progress.txt")) * s.project.num / s.project.den / 1000000
+            (j.done + std.num.min(now, j.steps[j.step].frames)) * 100 / std.num.max(j.all, 1)
+        }
+    }
+}
+
+/// Call often. True when something on screen may have changed.
+pub fn work(mut s: State) -> bool needs { std.sys.Fs, Cut } {
+    if std.mem.replace(mut s.job, .None) is .Some(j) {
+        let code = Cut.poll(j.proc)
+        if code < 0 {
+            let p = std.num.clamp(percent_of(s, j), 0, 99)
+            let moved = p != s.percent
+            s.percent = p
+            s.job = .Some(j)
+            return moved
+        }
+        s.percent = 0
+        match j.stage {
+            .Probe => after_probe(mut s, move j)
+            .Convert => after_convert(mut s, move j, code == 0)
+            .Export => after_step(mut s, move j, code == 0)
+        }
+        return true
+    }
+    if s.queue.len() == 0 { return false }
+    let w = Want { path: s.queue[0].path.clone(), media: s.queue[0].media }
+    s.queue = s.queue.slice(1, s.queue.len())
+    begin_probe(mut s, move w)
+    true
+}
+
+pub fn cancel(mut s: State) needs { Cut } {
+    s.queue = []
+    if std.mem.replace(mut s.job, .None) is .Some(j) {
+        Cut.kill(j.proc)
+        match j.stage {
+            .Probe => {}
+            .Convert => delete_media("${key_dir(s, j.key)}.tmp")
+            .Export => { let _ = Cut.delete(raw(part_name(j.out))); clear_export(s, j.steps.len()) }
+        }
+        say(mut s, "Cancelled")
+    }
+}
+
+/// Deletes converted files that this project doesn't use. Other projects convert theirs again.
+pub fn clean_up(mut s: State) needs { std.sys.Fs, Cut } {
+    let freed: i64 = 0
+    let found = try { std.sys.Fs.list(media_dir(s))? } catch { std.sys.IoError { .. } => return }
+    for d in found {
+        let key = d.name.replace(".tmp", "")
+        if !plain_key(key) { continue }
+        let used = false
+        for m in s.project.media { if m.key == key && d.name == key { used = true } }
+        if used { continue }
+        let dir = "${media_dir(s)}/${d.name}"
+        for f in ["edit.mkv", "view.mjpg", "sound.pcm"] { freed += std.num.max(file_size("$dir/$f"), 0) }
+        delete_media(dir)
+    }
+    say(mut s, if freed > 0 { "Freed ${freed / 1000000} MB" } else { "Nothing to clean up" })
+}
+
+/// Everything that was ever converted, for uninstalling.
+pub fn remove_media(dir: str) needs { std.sys.Fs, Cut } {
+    let found = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    for d in found { if plain_key(d.name.replace(".tmp", "")) { delete_media("$dir/${d.name}") } }
+    for i in 0..1000u64 { if Cut.delete(raw("$dir/export/part$i.mp4")) == 0 { break } }
+    for f in ["sound.pcm", "parts.txt", "progress.txt", "log.txt"] { let _ = Cut.delete(raw("$dir/export/$f")) }
+    let _ = Cut.remove_dir(raw("$dir/export"))
+    let _ = Cut.delete(raw("$dir/probe.txt"))
+    let _ = Cut.remove_dir(raw(dir))
+}

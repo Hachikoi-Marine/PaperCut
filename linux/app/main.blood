@@ -1,0 +1,20 @@
+/// Paper Cut on Linux.
+namespace papercut
+
+const HELP: str = "Paper Cut
+
+  papercut [FILES]               open the window, and bring in media or open a project
+  papercut --render PROJECT OUT  export without a window (.mp4, .mp3 or .wav)
+  papercut --version"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Win, Cut, ui.WindowHost, std.Unsafe } {
+        let args = std.os.args()
+        match if args.len() > 0 { args[0].clone() } else { "" } {
+            "--render" => if args.len() == 3 { run_render(args[1], args[2]) } else { complain(HELP); 2 }
+            "--version" => { complain("$NAME $VERSION"); 0 }
+            "--help" => { complain(HELP); 0 }
+            _ => run_window(args)
+        }
+    }
+}

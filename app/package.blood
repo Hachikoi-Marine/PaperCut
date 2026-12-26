@@ -1,0 +1,61 @@
+Package {
+    name: "papercut"
+    version: "0.1.0"
+    entry: "papercut.main"
+    deps: [Dep { name: "ui", allow_ffi: true }, Dep { name: "ui.app", allow_ffi: true }]
+    ffi: Ffi {
+        // build.ps1 fills this list in from win32.blood.
+        symbols: [
+            "papercut_*",
+            "AppendMenuW",
+            "CloseHandle",
+            "CopyFileW",
+            "CreateFileMappingW",
+            "CreateMutexW",
+            "CreatePopupMenu",
+            "CreateThread",
+            "CreateWindowExW",
+            "DefWindowProcW",
+            "DestroyMenu",
+            "DispatchMessageW",
+            "FindResourceW",
+            "FindWindowExW",
+            "GetCurrentThreadId",
+            "GetCursorPos",
+            "GetEnvironmentVariableW",
+            "GetLastError",
+            "GetMessageW",
+            "GetModuleFileNameW",
+            "GetModuleHandleW",
+            "GetSystemMetrics",
+            "GetTickCount64",
+            "GetWindowThreadProcessId",
+            "KillTimer",
+            "LoadImageW",
+            "LoadResource",
+            "LockResource",
+            "MapViewOfFileEx",
+            "MessageBoxW",
+            "OpenMutexW",
+            "PeekMessageW",
+            "PostMessageW",
+            "PostThreadMessageW",
+            "RegDeleteTreeW",
+            "RegisterClassExW",
+            "RegSetKeyValueW",
+            "RemoveDirectoryW",
+            "SetForegroundWindow",
+            "SetTimer",
+            "Shell_NotifyIconW",
+            "ShellExecuteW",
+            "SizeofResource",
+            "Sleep",
+            "TrackPopupMenu",
+            "VirtualAlloc",
+        ]
+        windows: Link {
+            c_sources: ["shortcut.c", "download.c", "media.c", "host_win.c"]
+            libs: ["advapi32", "user32", "gdi32", "shell32", "ole32", "uuid", "windowscodecs", "winmm", "cabinet"]
+        }
+    }
+}

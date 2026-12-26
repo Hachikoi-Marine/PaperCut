@@ -1,0 +1,14 @@
+Package {
+    name: "papercut"
+    version: "0.1.0"
+    entry: "papercut.main"
+    deps: [Dep { name: "ui", allow_ffi: true }, Dep { name: "ui.app", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["papercut_*"]
+        linux: Link {
+            c_sources: ["media.c", "host_linux.c"]
+            c_flags: ["-std=gnu23", "-I/usr/include/dbus-1.0", "-I/usr/lib/x86_64-linux-gnu/dbus-1.0/include", "-I/usr/lib/dbus-1.0/include"]
+            libs: ["dbus-1", "turbojpeg", "pthread", "dl", "m"]
+        }
+    }
+}

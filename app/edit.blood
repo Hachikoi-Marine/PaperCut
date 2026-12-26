@@ -1,0 +1,367 @@
+/// The edit: one video track, several audio tracks, and what can be done to them. All of it is plain
+/// data and arithmetic, counted in frames of the project's frame rate, so it can be tested alone.
+///
+/// The video track never has holes: every clip starts where the one before it ends. A black clip
+/// (`media` is `BLACK`) stands in where a pasted section needs one. Audio clips sit wherever they are
+/// put, but never on top of each other.
+namespace papercut
+
+pub const BLACK: i64 = -1
+
+pub const JOIN_NONE: u8 = 0
+pub const JOIN_FADE: u8 = 1
+pub const JOIN_DIP: u8 = 2
+pub const JOIN_WIPE: u8 = 3
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Clip {
+    id: u64
+    media: i64
+    /// The first frame used from the media.
+    from: i64 = 0
+    len: i64
+    at: i64 = 0
+    /// Loudness in percent.
+    gain: i64 = 100
+    mute: bool = false
+    /// The transition from the clip before this one, and how many frames it lasts.
+    join: u8 = 0
+    join_len: i64 = 0
+}
+
+pub fn Clip.end(c: Clip) -> i64 { c.at + c.len }
+pub fn Clip.covers(c: Clip, frame: i64) -> bool { frame >= c.at && frame < c.at + c.len }
+
+@derive(Eq, Show, std.Json)
+pub struct Track { clips: Vec<Clip> = [], mute: bool = false }
+
+@derive(Eq, Show, std.Json)
+pub struct Edit { video: Vec<Clip> = [], audio: Vec<Track> = [], next_id: u64 = 1 }
+
+/// A copied section. `whole` means that it was cut out of every track at once.
+@derive(Eq, Show)
+pub struct Scrap { whole: bool = false, len: i64 = 0, video: Vec<Clip> = [], audio: Vec<Track> = [], track: u64 = 0 }
+
+pub fn Edit.fresh() -> Edit { Edit { audio: [Track {}] } }
+
+fn new_id(mut e: Edit) -> u64 { let id = e.next_id; e.next_id += 1; id }
+
+pub fn Edit.video_len(e: Edit) -> i64 {
+    let n: i64 = 0
+    for c in e.video { n += c.len }
+    n
+}
+
+pub fn Edit.total(e: Edit) -> i64 {
+    let n = e.video_len()
+    for t in e.audio { for c in t.clips { n = std.num.max(n, c.end()) } }
+    n
+}
+
+/// Puts the video clips end to end, drops black at the very end and sorts the audio.
+pub fn Edit.settle(mut e: Edit) {
+    while e.video.len() > 0 && e.video[e.video.len() - 1].media == BLACK { e.video.truncate(e.video.len() - 1) }
+    let at: i64 = 0
+    for c in mut e.video { c.at = at; at += c.len }
+    for t in mut e.audio { t.clips.sort_by { (a: Clip, b: Clip) -> Ordering => a.at.cmp(b.at) } }
+}
+
+/// Where a clip is: its track (0 is video, 1 the first audio track) and its place in that track.
+@derive(Copy, Eq, Show)
+pub struct Spot { track: u64, ix: u64 }
+
+pub fn Edit.find(e: Edit, id: u64) -> Option<Spot> {
+    for i in 0..e.video.len() { if e.video[i].id == id { return .Some(Spot { track: 0, ix: i }) } }
+    for t in 0..e.audio.len() {
+        for i in 0..e.audio[t].clips.len() { if e.audio[t].clips[i].id == id { return .Some(Spot { track: t + 1, ix: i }) } }
+    }
+    .None
+}
+
+pub fn Edit.at(e: Edit, s: Spot) -> Clip { if s.track == 0 { e.video[s.ix] } else { e.audio[s.track - 1].clips[s.ix] } }
+pub fn Edit.clip(e: Edit, id: u64) -> Option<Clip> { if e.find(id) is .Some(s) { .Some(e.at(s)) } else { .None } }
+
+pub fn Edit.put(mut e: Edit, c: Clip) {
+    if e.find(c.id) is .Some(s) { if s.track == 0 { e.video[s.ix] = c } else { e.audio[s.track - 1].clips[s.ix] = c } }
+}
+
+/// `c` divided `n` frames in. The transition stays with the left part.
+fn halves(mut e: Edit, c: Clip, n: i64) -> (Clip, Clip) {
+    (Clip { len: n, ..c }, Clip { id: new_id(mut e), from: c.from + n, at: c.at + n, len: c.len - n, join: 0, join_len: 0, ..c })
+}
+
+fn split_list(mut e: Edit, list: Vec<Clip>, frame: i64) -> Vec<Clip> {
+    let out: Vec<Clip> = []
+    for c in list {
+        if frame > c.at && frame < c.end() {
+            let (a, b) = halves(mut e, c, frame - c.at)
+            out.push(a)
+            out.push(b)
+        } else { out.push(c) }
+    }
+    out
+}
+
+/// Splits at `frame`: only the clip `id` when it is there, or else every track.
+pub fn Edit.split(mut e: Edit, frame: i64, id: u64) {
+    let only: Option<u64> = .None
+    if e.find(id) is .Some(s) { if e.at(s).covers(frame) { only = .Some(s.track) } }
+    if (only ?? 0) == 0 {
+        let v = e.video.clone()
+        e.video = split_list(mut e, v, frame)
+    }
+    for t in 0..e.audio.len() {
+        if (only ?? (t + 1)) == t + 1 {
+            let v = e.audio[t].clips.clone()
+            let after = split_list(mut e, v, frame)
+            e.audio[t].clips = move after
+        }
+    }
+}
+
+/// Deletes one clip. Later video moves up; audio stays where it is.
+pub fn Edit.remove(mut e: Edit, id: u64) {
+    e.video.retain { c => c.id != id }
+    for t in mut e.audio { t.clips.retain { c => c.id != id } }
+    e.settle()
+}
+
+fn within(list: Vec<Clip>, a: i64, b: i64) -> Vec<Clip> {
+    let out: Vec<Clip> = []
+    for c in list {
+        let lo = std.num.max(c.at, a)
+        let hi = std.num.min(c.end(), b)
+        if hi > lo {
+            let whole_start = lo == c.at
+            out.push(Clip { from: c.from + (lo - c.at), at: lo - a, len: hi - lo, join: if whole_start { c.join } else { 0 }, join_len: if whole_start { c.join_len } else { 0 }, ..c })
+        }
+    }
+    out
+}
+
+/// A copy of everything between two frames, on every track.
+pub fn Edit.copy_range(e: Edit, a: i64, b: i64) -> Scrap {
+    let audio: Vec<Track> = []
+    for t in e.audio { audio.push(Track { clips: within(t.clips, a, b), mute: t.mute }) }
+    Scrap { whole: true, len: b - a, video: within(e.video, a, b), audio: move audio }
+}
+
+pub fn Edit.copy_clip(e: Edit, id: u64) -> Option<Scrap> {
+    let .Some(s) = e.find(id) else { return .None }
+    let c = Clip { at: 0, ..e.at(s) }
+    if s.track == 0 { return .Some(Scrap { len: c.len, video: [c] }) }
+    .Some(Scrap { len: c.len, audio: [Track { clips: [c] }], track: s.track })
+}
+
+/// Takes a section out of every track and closes the hole, so that sound and picture stay together.
+pub fn Edit.remove_range(mut e: Edit, a: i64, b: i64) {
+    e.split(a, 0)
+    e.split(b, 0)
+    e.video.retain { c => c.at < a || c.at >= b }
+    for t in mut e.audio {
+        t.clips.retain { c => c.at < a || c.at >= b }
+        for c in mut t.clips { if c.at >= b { c.at = c.at - (b - a) } }
+    }
+    e.settle()
+}
+
+/// Black after the video, so that something can be put at `frame`.
+fn pad_video(mut e: Edit, frame: i64) {
+    let have = e.video_len()
+    if have < frame { let id = new_id(mut e); e.video.push(Clip { id, media: BLACK, at: have, len: frame - have }) }
+}
+
+fn insert_video(mut e: Edit, clips: Vec<Clip>, frame: i64) {
+    let v = e.video.clone()
+    let cut = split_list(mut e, v, frame)
+    let out: Vec<Clip> = []
+    let placed = false
+    for c in cut {
+        if !placed && c.at >= frame { placed = true; for n in clips { out.push(n) } }
+        out.push(c)
+    }
+    if !placed { for n in clips { out.push(n) } }
+    e.video = move out
+}
+
+/// Whether an audio track has room, leaving clip `but` out of it.
+pub fn Track.fits(t: Track, at: i64, len: i64, but: u64) -> bool {
+    if at < 0 { return false }
+    for c in t.clips { if c.id != but && at < c.end() && at + len > c.at { return false } }
+    true
+}
+
+/// Puts an audio clip on track `want` (from 0) if it fits there, or else on the first that has room.
+pub fn Edit.add_audio(mut e: Edit, c: Clip, want: u64) -> u64 {
+    let id = new_id(mut e)
+    let c = Clip { id, join: 0, join_len: 0, ..c }
+    let to = e.audio.len()
+    for i in 0..e.audio.len() { if to == e.audio.len() && e.audio[i].fits(c.at, c.len, 0) { to = i } }
+    if want < e.audio.len() && e.audio[want].fits(c.at, c.len, 0) { to = want }
+    if to == e.audio.len() { e.audio.push(Track {}) }
+    e.audio[to].clips.push(c)
+    e.settle()
+    id
+}
+
+/// Adds a clip after the last one.
+pub fn Edit.add_video(mut e: Edit, media: i64, len: i64) -> u64 {
+    let id = new_id(mut e)
+    e.video.push(Clip { id, media, len })
+    e.settle()
+    id
+}
+
+/// Pastes at `frame`. A section goes into every track and moves what follows; a single clip only
+/// touches its own track. Returns the new clip, or 0 for a section.
+pub fn Edit.paste(mut e: Edit, s: Scrap, frame: i64) -> u64 {
+    if !s.whole {
+        if s.video.len() > 0 {
+            let id = new_id(mut e)
+            let at = std.num.min(frame, e.video_len())
+            insert_video(mut e, [Clip { id, ..s.video[0] }], at)
+            e.settle()
+            return id
+        }
+        if s.audio.len() == 0 { return 0 }
+        let c = Clip { at: frame, ..s.audio[0].clips[0] }
+        return e.add_audio(c, s.track - 1)
+    }
+    pad_video(mut e, frame)
+    let fresh: Vec<Clip> = []
+    let have: i64 = 0
+    for c in s.video { let id = new_id(mut e); fresh.push(Clip { id, ..c }); have += c.len }
+    if have < s.len { let id = new_id(mut e); fresh.push(Clip { id, media: BLACK, len: s.len - have }) }
+    insert_video(mut e, fresh, frame)
+    while e.audio.len() < s.audio.len() { e.audio.push(Track {}) }
+    for t in 0..e.audio.len() {
+        let v = e.audio[t].clips.clone()
+        let cut = split_list(mut e, v, frame)
+        for c in mut cut { if c.at >= frame { c.at = c.at + s.len } }
+        if t < s.audio.len() { for c in s.audio[t].clips { let id = new_id(mut e); cut.push(Clip { id, at: c.at + frame, ..c }) } }
+        e.audio[t].clips = move cut
+    }
+    e.settle()
+    0
+}
+
+/// Moves the sound of a video clip to an audio track of its own. Returns the new clip, or 0.
+pub fn Edit.separate(mut e: Edit, id: u64) -> u64 {
+    let .Some(s) = e.find(id) else { return 0 }
+    if s.track != 0 { return 0 }
+    let c = e.at(s)
+    if c.mute || c.media == BLACK { return 0 }
+    e.video[s.ix].mute = true
+    e.add_audio(Clip { mute: false, ..c }, 0)
+}
+
+/// Moves a video clip so that it comes before the one that is at `frame` now.
+pub fn Edit.move_video(mut e: Edit, id: u64, frame: i64) {
+    let .Some(s) = e.find(id) else { return }
+    if s.track != 0 { return }
+    let c = e.at(s)
+    let out: Vec<Clip> = []
+    let placed = false
+    for o in e.video {
+        if !placed && frame < o.at + o.len / 2 { placed = true; out.push(c) }
+        if o.id != id { out.push(o) }
+    }
+    if !placed { out.push(c) }
+    e.video = move out
+    e.settle()
+}
+
+/// Moves an audio clip to another time or track (from 0). Nothing happens when it doesn't fit.
+pub fn Edit.move_audio(mut e: Edit, id: u64, track: u64, at: i64) -> bool {
+    let .Some(s) = e.find(id) else { return false }
+    let at = std.num.max(at, 0)
+    if s.track == 0 || track >= e.audio.len() { return false }
+    let c = Clip { at, ..e.at(s) }
+    if !e.audio[track].fits(at, c.len, id) { return false }
+    e.audio[s.track - 1].clips.retain { o => o.id != id }
+    e.audio[track].clips.push(c)
+    e.settle()
+    true
+}
+
+/// Drags the left edge of a clip by `by` frames, within what the media (`frames` long) has.
+pub fn Edit.trim_start(mut e: Edit, id: u64, by: i64) {
+    let .Some(s) = e.find(id) else { return }
+    let c = e.at(s)
+    let by = std.num.clamp(by, if c.media == BLACK { -c.len * 10 } else { -c.from }, c.len - 1)
+    let n = Clip { from: if c.media == BLACK { 0 } else { c.from + by }, len: c.len - by, at: if s.track == 0 { c.at } else { c.at + by }, ..c }
+    if s.track > 0 && !e.audio[s.track - 1].fits(n.at, n.len, id) { return }
+    e.put(n)
+    e.settle()
+}
+
+pub fn Edit.trim_end(mut e: Edit, id: u64, by: i64, frames: i64) {
+    let .Some(s) = e.find(id) else { return }
+    let c = e.at(s)
+    let most = if c.media == BLACK { c.len * 10 } else { std.num.max(frames - c.from, 1) }
+    let n = Clip { len: std.num.clamp(c.len + by, 1, most), ..c }
+    if s.track > 0 && !e.audio[s.track - 1].fits(n.at, n.len, id) { return }
+    e.put(n)
+    e.settle()
+}
+
+// ---- what plays when ----
+
+/// `len` frames that look the same way: clip `a` alone, or a transition from `a` to `b`. `media` is
+/// `BLACK` for black. `from` can lie outside the media during a transition; the nearest frame is
+/// held then.
+@derive(Copy, Eq, Show)
+pub struct Piece { at: i64, len: i64, a: i64, a_from: i64, b: i64 = -1, b_from: i64 = 0, join: u8 = 0 }
+
+/// The frames a transition takes up, before and after the cut at the start of clip `i`.
+pub fn join_span(list: Vec<Clip>, i: u64) -> (i64, i64) {
+    let c = list[i]
+    if c.join == JOIN_NONE || c.join_len < 2 { return (0, 0) }
+    if i == 0 { return (0, std.num.min(c.join_len, c.len / 2)) }
+    let half = std.num.min(c.join_len / 2, std.num.min(list[i - 1].len, c.len) / 2)
+    (half, half)
+}
+
+/// The video track as a gapless list of pieces. The preview and the export both follow it.
+pub fn Edit.pieces(e: Edit) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let n = e.video.len()
+    for i in 0..n {
+        let c = e.video[i]
+        let (before, after) = join_span(e.video, i)
+        if before + after > 0 {
+            let p = if i == 0 { Clip { id: 0, media: BLACK, len: 0 } } else { e.video[i - 1] }
+            out.push(Piece { at: c.at - before, len: before + after, a: p.media, a_from: p.from + p.len - before, b: c.media, b_from: c.from - before, join: c.join })
+        }
+        let next: i64 = 0
+        if i + 1 < n { let (b, _) = join_span(e.video, i + 1); next = b }
+        let len = c.len - after - next
+        if len > 0 { out.push(Piece { at: c.at + after, len, a: c.media, a_from: c.from + after }) }
+    }
+    out
+}
+
+/// A stretch of sound: `len` frames of `media` from `from`, starting at `at`, with the loudness going
+/// evenly from `g0` to `g1` percent.
+@derive(Copy, Eq, Show)
+pub struct Sound { media: i64, from: i64, at: i64, len: i64, g0: i64, g1: i64 }
+
+pub fn Edit.sounds(e: Edit) -> Vec<Sound> {
+    let out: Vec<Sound> = []
+    let n = e.video.len()
+    for i in 0..n {
+        let c = e.video[i]
+        if c.mute || c.media == BLACK || c.gain <= 0 { continue }
+        let (b, a) = join_span(e.video, i)
+        let (nb, na) = if i + 1 < n { join_span(e.video, i + 1) } else { (0i64, 0i64) }
+        if a + b > 0 { out.push(Sound { media: c.media, from: c.from - b, at: c.at - b, len: a + b, g0: 0, g1: c.gain }) }
+        let len = c.len - a - nb
+        if len > 0 { out.push(Sound { media: c.media, from: c.from + a, at: c.at + a, len, g0: c.gain, g1: c.gain }) }
+        if na + nb > 0 { out.push(Sound { media: c.media, from: c.from + c.len - nb, at: c.end() - nb, len: na + nb, g0: c.gain, g1: 0 }) }
+    }
+    for t in e.audio {
+        if t.mute { continue }
+        for c in t.clips { if !c.mute && c.gain > 0 { out.push(Sound { media: c.media, from: c.from, at: c.at, len: c.len, g0: c.gain, g1: c.gain }) } }
+    }
+    out
+}
