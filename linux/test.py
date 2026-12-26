@@ -57,6 +57,8 @@ finally:
     if p.poll() is None: p.terminate()
     try: p.wait(10)
     except subprocess.TimeoutExpired: p.kill()
+    # Ending the AppImage's starter leaves the program itself running.
+    subprocess.run(["pkill", "-x", "papercut|AppRun"]); time.sleep(1)
 saved = out / "saved.papercut"; saved.write_text(json.dumps(json.loads(session.read_text())["project"]))
 for name in ("out.mp4", "out.mp3"):
     r = subprocess.run([app, "--render", saved, out / name], env=env, capture_output=True, text=True, timeout=120)
@@ -76,6 +78,7 @@ def release(v, digest): (feed / "latest.json").write_text(json.dumps({"tag_name"
 env = {**env, "PAPERCUT_TEST": "1", "PAPERCUT_TEST_FEED": feed.as_uri() + "/"}; env.pop("APPIMAGE_EXTRACT_AND_RUN")
 def window():
     r = subprocess.run(["xdotool", "search", "--onlyvisible", "--name", "^Paper Cut"], capture_output=True, text=True).stdout.split(); return r[0] if r else ""
+assert not window(), "the first copy is still open"
 release("99.1.2", "0" * 64); old = sha(mine); p = subprocess.Popen([mine], env=env, stdout=log.open("a"), stderr=subprocess.STDOUT)
 until("opens again", window); time.sleep(3); shot("update"); x("mousemove", 1025, 744, "click", 1); time.sleep(4); shot("damaged")
 assert p.poll() is None and sha(mine) == old and not (out / "my copy.AppImage.new").exists(); print("ok   refuses a damaged update")
@@ -86,4 +89,4 @@ if p.poll() is None: shot("failed"); sys.exit("FAIL the update didn't restart it
 assert sha(mine) == sha(new) and os.access(mine, os.X_OK); print("ok   replaces the AppImage")
 while not window() and time.time() < end: time.sleep(.2)
 time.sleep(2); shot("updated"); assert window(), "it didn't open again"; print("ok   opens the new one by itself")
-subprocess.run(["pkill", "-x", "papercut"])
+subprocess.run(["pkill", "-x", "papercut|AppRun"])
