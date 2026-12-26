@@ -23,6 +23,8 @@ pub fn at_home() -> bool needs { std.sys.Fs, Win, std.Unsafe } {
 
 /// Closes every running copy and waits for them to be gone.
 fn stop_running() needs { Win, std.Unsafe } {
+    wr(SHARED, W_CLOSING, 1)
+    defer wr(SHARED, W_CLOSING, 0)
     let window = our_window()
     if window != 0 { let _ = Win.post(window, WM_CLOSE, 0, 0) }
     let offer = update_window()
@@ -92,8 +94,9 @@ pub fn run_uninstall() -> u8 needs { std.sys.Fs, Cut, Win, std.Unsafe } {
     0
 }
 
-struct Setup { update: bool = false, problem: str = "", logo_w: u64 = 0, logo_h: u64 = 0, logo: ui.ImageId = ui.ImageId.none(), done: bool = false }
-enum Step { Go }
+/// `ask`: installed, and asking to be let through the ransomware protection.
+struct Setup { ask: bool = false, update: bool = false, problem: str = "", logo_w: u64 = 0, logo_h: u64 = 0, logo: ui.ImageId = ui.ImageId.none(), done: bool = false }
+enum Step { Go, Allow, Skip }
 
 /// The picture build.ps1 puts inside the program: its width and height, then its pixels.
 pub struct Logo { w: u64 = 0, h: u64 = 0, pixels: Vec<u8> = [] }
@@ -120,10 +123,46 @@ pub fn logo_view<M>(mut v: ui.View<M>, w: u64, h: u64, id: ui.ImageId) {
     }
 }
 
+fn ask_view(mut v: ui.View<Step>, problem: str) {
+    let ink = v.style(words(13.0, ui.FACE_REGULAR, INK_RGB))
+    v.col("why", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+        v.text("ask1", "Let $NAME save in Downloads, Documents and Videos?", ink)
+        v.text("ask2", if problem.is_empty() { "Windows asks you to confirm." } else { problem.clone() }, v.style(words(13.0, ui.FACE_REGULAR, MUTED_RGB)))
+    }
+    v.row("choice", ui.Box { gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+        v.button_styled("skip", "Not now", v.style(pill(false)), .Skip)
+        v.button_styled("allow", "Allow", v.style(pill(true)), .Allow)
+    }
+}
+
+/// Whether the installer should ask to be let through the ransomware protection. A test run says so itself.
+fn should_ask() -> bool needs { std.sys.Fs, Cut, Win, std.Unsafe } {
+    let known = Settings.parse(std.sys.Fs.read_text("${install_dir()}settings.json") ?? "") ?? Settings {}
+    if known.allowed { return false }
+    if !env_text("PAPERCUT_TEST").is_empty() { return !env_text("PAPERCUT_TEST_GUARDED").is_empty() }
+    Cut.guarded() != 0
+}
+
+/// Asks Windows, and remembers a yes for the next update.
+fn allow_installed() -> str needs { std.sys.Fs, Cut, Win, std.Unsafe } {
+    match Cut.request(raw(installed_exe())) {
+        0 => {
+            let path = "${install_dir()}settings.json"
+            let kept = Settings.parse(std.sys.Fs.read_text(path) ?? "") ?? Settings {}
+            kept.allowed = true
+            let _ = std.sys.write_text(path, kept.text()) ?? ()
+            ""
+        }
+        1 => "You said no in the Windows prompt. You can also do this later."
+        _ => "Windows refused it. You can still save in other folders."
+    }
+}
+
 fn draw_setup(s: Setup, mut v: ui.View<Step>) {
     let root = v.style(ui.Style { bg: .Some(rgb(PAPER_RGB)), pad: ui.Insets.all(28.0) })
     v.col("root", ui.Box { h: .Fill, gap: 20.0, align: .Center, style: root }) { mut v =>
         logo_view(mut v, s.logo_w, s.logo_h, s.logo)
+        if s.ask { ask_view(mut v, s.problem); return }
         let line = if !s.problem.is_empty() { s.problem.clone() }
             else if s.update { "$NAME is already installed. Your settings are kept." }
             else { TAGLINE }
@@ -141,7 +180,7 @@ pub fn run_install_now() -> u8 needs { std.sys.Fs, Win, std.Unsafe } {
     0
 }
 
-pub fn run_setup() -> u8 needs { std.sys.Fs, Win, ui.WindowHost, std.Unsafe } {
+pub fn run_setup() -> u8 needs { std.sys.Fs, Cut, Win, ui.WindowHost, std.Unsafe } {
     let exe = installed_exe()
     let update = std.sys.Fs.exists(exe) ?? false
     let s = Setup { update }
@@ -156,7 +195,9 @@ pub fn run_setup() -> u8 needs { std.sys.Fs, Win, ui.WindowHost, std.Unsafe } {
             { _s, mut sh => sh.window(ui.app.MAIN, title, 420.0, 420.0) },
             { _id, s, mut v => draw_setup(s, mut v) },
             { mut s, move msg, mut _cmds => match move msg {
-                .Go => { s.problem = install(); s.done = s.problem.is_empty() }
+                .Go => { s.problem = install(); if s.problem.is_empty() { s.ask = should_ask(); s.done = !s.ask } }
+                .Allow => { s.problem = allow_installed(); s.done = s.problem.is_empty() }
+                .Skip => { s.done = true }
             } },
         )
         if going && !loaded {

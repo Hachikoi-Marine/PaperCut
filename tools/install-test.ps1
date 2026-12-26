@@ -29,7 +29,7 @@ public static class T {
 }
 '@
 [void][T]::SetProcessDpiAwarenessContext([IntPtr](-4))
-$old=@{}; foreach($n in 'LOCALAPPDATA','APPDATA','TEMP','TMP','PAPERCUT_TEST','PAPERCUT_TEST_FEED'){ $old[$n]=[Environment]::GetEnvironmentVariable($n) }
+$old=@{}; foreach($n in 'LOCALAPPDATA','APPDATA','TEMP','TMP','PAPERCUT_TEST','PAPERCUT_TEST_FEED','PAPERCUT_TEST_GUARDED'){ $old[$n]=[Environment]::GetEnvironmentVariable($n) }
 function Sandbox { $env:LOCALAPPDATA="$Out\local"; $env:APPDATA="$Out\roaming"; $env:TEMP=$env:TMP="$Out\temp"; $env:PAPERCUT_TEST='1'; $env:PAPERCUT_TEST_FEED='file:///'+$feed.Replace('\','/')+'/' }
 function Restore { foreach($n in $old.Keys){ [Environment]::SetEnvironmentVariable($n,$old[$n]) } }
 function Launch($file,$a){ Sandbox; try { if($a){ Start-Process $file $a -PassThru }else{ Start-Process $file -PassThru } } finally { Restore } }
@@ -40,10 +40,14 @@ function Until($f){ for($i=0;$i -lt 120;$i++){ if(& $f){return $true}; Start-Sle
 $app="$Out\local\Programs\$file\$file.exe"; $lnk="$Out\roaming\Microsoft\Windows\Start Menu\Programs\$name.lnk"
 function Startup { (Get-ItemProperty "$cv\Run")."$name Test" }
 try {
-  $p=Launch "$Out\setup\$file-Setup.exe"; $h=[T]::Wait('BloodUiWindowClass',"Install $name Test"); Start-Sleep -Milliseconds 900
+  # As on a computer with ransomware protection: the first install asks, and Not now goes on without it.
+  $env:PAPERCUT_TEST_GUARDED='1'; $p=Launch "$Out\setup\$file-Setup.exe"; $env:PAPERCUT_TEST_GUARDED=$old['PAPERCUT_TEST_GUARDED']; $h=[T]::Wait('BloodUiWindowClass',"Install $name Test"); Start-Sleep -Milliseconds 900
   & "$PSScriptRoot\shot.ps1" -ProcId $p.Id -Out "$Out\install"
   Check 'the window has an icon' ([T]::GetClassLongPtr($h,-14) -ne [IntPtr]::Zero)
-  [T]::Click($h,210,316)
+  [T]::Click($h,210,316); Start-Sleep -Milliseconds 1200
+  & "$PSScriptRoot\shot.ps1" -ProcId $p.Id -Out "$Out\ask"
+  Check 'asks to be let through the ransomware protection' (-not $p.HasExited)
+  [T]::Click($h,165,340)
   $w=[T]::Wait('BloodUiWindowClass',"$name Test"); Start-Sleep -Milliseconds 900
   $q=Ours | Where-Object MainWindowHandle -eq $w; & "$PSScriptRoot\shot.ps1" -ProcId $q.Id -Out "$Out\app"
   Check 'installs, then opens the settings' ($p.HasExited -and $q.Path -eq $app)

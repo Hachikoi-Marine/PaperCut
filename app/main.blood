@@ -12,6 +12,8 @@ pub fn main() -> u8 {
             "--check" => run_check()
             "--update" => run_update()
             "--install-now" => run_install_now()
+            // Started as an administrator by papercut_request, after the person agreed.
+            "--allow-saving" => Cut.allow_self().to_u8()
             "--uninstall" => run_uninstall()
             // Use it from where it is, without installing.
             "--portable" => run_window(args.slice(1, args.len()))

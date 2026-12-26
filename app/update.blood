@@ -86,8 +86,9 @@ fn share_version(v: u32) needs { Win, std.Unsafe } {
 
 /// `--check`: tells the window and the engine about a newer version, then ends.
 pub fn run_check() -> u8 needs { std.sys.Fs, Win, std.Unsafe } {
-    let .Some(found) = latest() else { return 1 }
+    let .Some(found) = latest() else { wr(SHARED, W_CHECK, 2); wake_window(); return 1 }
     let v = newer(found.0)
+    wr(SHARED, W_CHECK, 1)
     share_version(v)
     if v == 0 { return 0 }
     let skipped = std.sys.Fs.read_text(skipped_path()) ?? ""

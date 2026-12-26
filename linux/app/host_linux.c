@@ -173,7 +173,14 @@ void papercut_reveal(const u8 *s, size_t n) {
     char *v[] = {"xdg-open", p, NULL}; detach(v); free(p);
 }
 
+void papercut_pause(uint32_t ms) { papercut_sleep(ms); }
+// Only Windows has these.
 void papercut_allow_page(void) {}
+int papercut_guarded(void) { return 0; }
+int papercut_allow_self(void) { return 2; }
+int papercut_request(const u8 *s, size_t n) { (void)s; (void)n; return 2; }
+
+void papercut_browse(const u8 *s, size_t n) { char *u = text(s, n), *v[] = {"xdg-open", u, NULL}; detach(v); free(u); }
 
 // ---- choosing files: the desktop's own dialog through its portal, or else zenity or kdialog ----
 static char *answer; static atomic_int asking; static int ask_kind; static char ask_name[256];

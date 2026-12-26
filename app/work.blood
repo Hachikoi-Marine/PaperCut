@@ -23,7 +23,7 @@ pub struct Job {
 }
 
 /// A folder that nothing could be written to. `guarded` when it was the ransomware protection of Windows.
-pub struct Blocked { folder: str, kind: i32, guarded: bool }
+pub struct Blocked { path: str, folder: str, kind: i32, guarded: bool, refused: i32 = 0 }
 
 @derive(std.Json)
 pub struct Session { project: Project = Project {}, file: str = "", saved: bool = true }
@@ -98,8 +98,23 @@ fn may_write(mut s: State, path: str, kind: i32) -> bool needs { Cut } {
     let r = Cut.can_write(raw(path))
     if r == 1 { return true }
     warn(mut s, "Couldn't save in ${folder_name(path)}")
-    s.blocked = .Some(Blocked { folder: folder_name(path), kind, guarded: r == 2 })
+    s.blocked = .Some(Blocked { path: path.clone(), folder: folder_name(path), kind, guarded: r == 2 })
     false
+}
+
+/// Asks Windows to let the app through, then goes on with what was blocked.
+pub fn allow_saving(mut s: State) -> bool needs { std.sys.Fs, Cut } {
+    let .Some(b) = std.mem.replace(mut s.blocked, .None) else { return false }
+    let r = Cut.request(raw(""))
+    if r != 0 {
+        if r == 2 { Cut.allow_page() }
+        s.blocked = .Some(Blocked { refused: r, ..b })
+        return false
+    }
+    // It can take a moment before Windows goes by the new list.
+    for _ in 0..10u64 { Cut.pause(300); if Cut.can_write(raw(b.path)) == 1 { break } }
+    if b.kind == ASK_SAVE { save_as(mut s, b.path) } else { begin_export(mut s, b.path) }
+    true
 }
 
 pub fn save_as(mut s: State, path: str) needs { std.sys.Fs, Cut } {

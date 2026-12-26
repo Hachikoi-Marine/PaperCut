@@ -27,6 +27,13 @@ pub extern service Cut {
     /// Whether a file could be made there: 1 yes, 0 no, 2 Windows' ransomware protection said no.
     fn can_write(path: [u8]) -> i32 = "papercut_can_write"
     /// Opens the page of Windows Security where programs are allowed through the ransomware protection.
+    /// Whether the ransomware protection of Windows is on.
+    fn guarded() -> i32 = "papercut_guarded"
+    /// Asks the person, with Windows' own prompt, to let `exe` through it (this program when empty).
+    /// 0 allowed, 1 they said no, 2 Windows refused.
+    fn request(exe: [u8]) -> i32 = "papercut_request"
+    fn pause(ms: u32) = "papercut_pause"
+    fn allow_self() -> i32 = "papercut_allow_self"
     fn allow_page() = "papercut_allow_page"
     fn delete(path: [u8]) -> i32 = "papercut_delete"
     fn remove_dir(path: [u8]) -> i32 = "papercut_remove_dir"

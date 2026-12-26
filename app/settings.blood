@@ -7,6 +7,8 @@ namespace papercut
 pub struct Settings {
     /// Show the shortcuts when the window opens. Turned off once they were closed.
     tips: bool = true
+    /// Allowed through the ransomware protection of Windows, so the installer needn't ask again.
+    allowed: bool = false
 }
 
 /// Files the app writes next to itself. Uninstalling deletes them, and then the empty folder.

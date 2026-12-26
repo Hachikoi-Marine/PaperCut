@@ -39,6 +39,7 @@ i64 papercut_stat(const u8 *s, size_t n, int when) {
 int papercut_rename(const u8 *a, size_t an, const u8 *b, size_t bn) { wchar_t *x = wide_n(a, an), *y = wide_n(b, bn); int ok = MoveFileExW(x, y, MOVEFILE_REPLACE_EXISTING); free(x); free(y); return ok; }
 int papercut_delete(const u8 *s, size_t n) { wchar_t *w = wide_n(s, n); int ok = DeleteFileW(w); free(w); return ok; }
 int papercut_remove_dir(const u8 *s, size_t n) { wchar_t *w = wide_n(s, n); int ok = RemoveDirectoryW(w); free(w); return ok; }
+void papercut_pause(uint32_t ms) { Sleep(ms); }
 void papercut_allow_page(void) { ShellExecuteW(NULL, NULL, L"windowsdefender://allowappthroughfolder/", NULL, NULL, SW_SHOWNORMAL); }
 // Opens the folder a file is in, with the file selected.
 void papercut_reveal(const u8 *s, size_t n) {

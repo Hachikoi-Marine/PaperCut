@@ -37,8 +37,11 @@ pub struct State {
     note: str = ""
     bad: bool = false
     exported: str = ""
-    /// What a "you haven't saved" question is about: 1 new, 2 open.
+    /// What the "Save your changes?" question is about: LEAVE_NEW, LEAVE_OPEN or LEAVE_CLOSE.
     confirm: u8 = 0
+    /// The same, while the edit is being saved first.
+    after_save: u8 = 0
+    quit: bool = false
     help: bool = false
     blocked: Option<Blocked> = .None
     settings: Settings = Settings {}
@@ -48,6 +51,7 @@ pub struct State {
     pic_w: i64 = 960
     pic_h: i64 = 540
     update: u32 = 0
+    checking: bool = false
 }
 
 pub enum Msg {
@@ -58,7 +62,7 @@ pub enum Msg {
     MarkIn, MarkOut, Unmark
     AddTrack, DropTrack(u64), MuteTrack(u64)
     Touch(Touch), Slide(f32), ZoomAt(f32, f32), ZoomAll
-    Cancel, CleanUp, Reveal, Help, Allow, Again, Sure, Back, Update, Tick
+    Cancel, CleanUp, Reveal, Help, Allow, Again, Sure, SaveFirst, Close, Back, Update, Check, Tick
 }
 
 /// Remembers the edit as it is, for Undo.
@@ -115,6 +119,36 @@ fn delete_now(mut s: State) needs { Cut } {
 
 fn ask(mut s: State, kind: i32, name: str) needs { Cut } { if s.asking is .None && Cut.ask(kind, raw(name)) != 0 { s.asking = .Some(kind) } }
 
+const LEAVE_NEW: u8 = 1
+const LEAVE_OPEN: u8 = 2
+const LEAVE_CLOSE: u8 = 3
+
+fn unsaved(s: State) -> bool { !s.saved && (s.total > 0 || !s.file.is_empty()) }
+
+/// Goes on when nothing would be lost, and asks otherwise.
+fn leave(mut s: State, what: u8) needs { std.sys.Fs, Cut } { if unsaved(s) { s.blocked = .None; s.help = false; s.confirm = what } else { go_on(mut s, what) } }
+
+fn go_on(mut s: State, what: u8) needs { std.sys.Fs, Cut } {
+    if what == LEAVE_NEW { start_new(mut s) }
+    else if what == LEAVE_OPEN { ask(mut s, ASK_OPEN, "") }
+    else if what == LEAVE_CLOSE { s.quit = true }
+}
+
+/// "Don't save", then close: the next start shows the edit as it was last saved.
+fn forget_changes(mut s: State) needs { std.sys.Fs, Cut } {
+    let file = s.file.clone()
+    start_new(mut s)
+    if !file.is_empty() { open_file(mut s, file) }
+}
+
+/// After "Save": goes on once the edit is saved, or drops it when saving was cancelled.
+fn finish_leaving(mut s: State) needs { std.sys.Fs, Cut } {
+    if s.after_save == 0 || !(s.asking is .None) || !(s.blocked is .None) { return }
+    let what = s.after_save
+    s.after_save = 0
+    if s.saved { go_on(mut s, what) }
+}
+
 fn start_new(mut s: State) needs { std.sys.Fs, Cut } {
     cancel(mut s)
     use_project(mut s, Project {}, "")
@@ -127,9 +161,11 @@ fn edited(mut s: State) needs { std.sys.Fs, Cut } { if s.bad { s.note = ""; s.ba
 fn on(mut s: State, move msg: Msg) needs { std.sys.Fs, Cut, Win, std.Unsafe } {
     match move msg {
         .Import => ask(mut s, ASK_IMPORT, "")
-        .New => if s.saved || s.total == 0 { start_new(mut s) } else { s.confirm = 1 }
-        .Open => if s.saved || s.total == 0 { ask(mut s, ASK_OPEN, "") } else { s.confirm = 2 }
-        .Sure => { let what = s.confirm; s.confirm = 0; if what == 1 { start_new(mut s) } else { ask(mut s, ASK_OPEN, "") } }
+        .New => leave(mut s, LEAVE_NEW)
+        .Open => leave(mut s, LEAVE_OPEN)
+        .Close => if closing_quietly() { s.quit = true } else if s.asking is .None { leave(mut s, LEAVE_CLOSE) }
+        .Sure => { let what = s.confirm; s.confirm = 0; if what == LEAVE_CLOSE { forget_changes(mut s) }; go_on(mut s, what) }
+        .SaveFirst => { s.after_save = s.confirm; s.confirm = 0; on(mut s, Msg.Save) }
         .Back => { s.confirm = 0; s.blocked = .None; if s.help { s.help = false; if s.settings.tips { s.settings.tips = false; let _ = save_settings(s.settings) } } }
         .Save => if s.file.is_empty() { ask(mut s, ASK_SAVE, "My edit.papercut") } else { let f = s.file.clone(); save_as(mut s, f) }
         .SaveAs => { let n = if s.file.is_empty() { "My edit.papercut" } else { file_name(s.file) }; ask(mut s, ASK_SAVE, n) }
@@ -221,9 +257,10 @@ fn on(mut s: State, move msg: Msg) needs { std.sys.Fs, Cut, Win, std.Unsafe } {
         .CleanUp => if s.job is .None { clean_up(mut s) }
         .Reveal => if !s.exported.is_empty() { Cut.reveal(raw(s.exported)) }
         .Help => { s.help = true }
-        .Allow => Cut.allow_page()
+        .Allow => if allow_saving(mut s) { s.settings.allowed = true; let _ = save_settings(s.settings) }
         .Again => if std.mem.replace(mut s.blocked, .None) is .Some(b) { on(mut s, if b.kind == ASK_SAVE { Msg.SaveAs } else { Msg.Export }) }
         .Update => run_self("--update")
+        .Check => if !s.checking { ask_update(mut s) }
     }
 }
 
@@ -250,8 +287,8 @@ fn blocked_buttons(mut v: ui.View<Msg>, guarded: bool) {
     v.row("bend", ui.Box { gap: 8.0, align: .Center }) { mut v =>
         v.space()
         v.button_styled("bno", "Close", v.style(pill(false)), Msg.Back)
-        v.button_styled("byes", "Try again", v.style(pill(!guarded)), Msg.Again)
-        if guarded { v.button_styled("ballow", "Allow Paper Cut", v.style(pill(true)), Msg.Allow) }
+        v.button_styled("byes", "Another folder", v.style(pill(!guarded)), Msg.Again)
+        if guarded { v.button_styled("ballow", "Allow", v.style(pill(true)), Msg.Allow) }
     }
 }
 fn option(mut v: ui.View<Msg>, key: str, text: str, on: bool, move msg: Msg) {
@@ -433,28 +470,33 @@ pub fn draw(s: State, mut v: ui.View<Msg>) needs { Cut } {
                 if !s.exported.is_empty() { option(mut v, "show", "Show file", false, .Reveal) }
                 v.space()
                 if s.project.w > 0 { v.text("size", "${s.project.w} × ${s.project.h}, ${rate_text(s.project)} fps", muted) }
+                v.text("version", "Version $VERSION", muted)
+                if s.job is .None && s.update == 0 { option(mut v, "check", "Check for updates", false, .Check) }
                 if s.job is .None { option(mut v, "clean", "Clean up", false, .CleanUp) }
             }
         }
-        ui.kit.dialog(mut v, "unsaved", s.confirm != 0, "This edit isn't saved", .Dark, Msg.Back, |mut v| {
-            v.text("lost", "It will be gone if you go on.", muted)
+        ui.kit.dialog(mut v, "unsaved", s.confirm != 0, "Save your changes?", .Dark, Msg.Back, |mut v| {
+            v.text("lost", "If you don't, the changes since you last saved are lost.", muted)
             v.row("answer", ui.Box { gap: 8.0, align: .Center }, |mut v| {
                 v.space()
-                v.button_styled("no", "Go back", v.style(pill(false)), Msg.Back)
-                v.button_styled("yes", "Go on without saving", v.style(pill(true)), Msg.Sure)
+                v.button_styled("no", "Cancel", v.style(pill(false)), Msg.Back)
+                v.button_styled("drop", "Don't save", v.style(pill(false)), Msg.Sure)
+                v.button_styled("yes", "Save", v.style(pill(true)), Msg.SaveFirst)
             })
         })
         let folder = if s.blocked is .Some(b) { b.folder.clone() } else { "" }
         let guarded = if s.blocked is .Some(b) { b.guarded } else { false }
+        let refused = if s.blocked is .Some(b) { b.refused } else { 0 }
         ui.kit.dialog(mut v, "blocked", !folder.is_empty(), "Couldn't save in $folder", .Dark, Msg.Back, |mut v| {
-            if guarded {
-                v.text("b1", "Windows' ransomware protection blocked Paper Cut there.", muted)
-                v.text("b2", "Your edit is safe. You only have to allow the app once:", muted)
-                v.text("b3", "1. Click Allow Paper Cut to open Windows Security", muted)
-                v.text("b4", "2. Add an allowed app, Recently blocked apps", muted)
-                v.text("b5", "3. Click + next to PaperCut.exe, then Try again here", muted)
-                v.text("b6", "Or click Try again and pick another folder.", muted)
-            } else { v.text("b1", "Paper Cut isn't allowed to write there. Pick another folder.", muted) }
+            if !guarded { v.text("b1", "Paper Cut isn't allowed to write there. Pick another folder.", muted) }
+            else if refused == 2 {
+                v.text("b1", "Windows refused the change, so its settings were opened instead.", muted)
+                v.text("b2", "Add PaperCut.exe there, or pick another folder.", muted)
+            } else {
+                v.text("b1", "Windows protects this folder from apps it doesn't know.", muted)
+                v.text("b2", if refused == 1 { "It's still blocked, because the Windows prompt was declined." } else { "Allow Paper Cut to save there? Windows asks you to confirm." }, muted)
+                v.text("b3", "This is only needed once, and your edit is safe.", muted)
+            }
             blocked_buttons(mut v, guarded)
         })
         ui.kit.dialog(mut v, "help", s.help, "Shortcuts", .Dark, Msg.Back, |mut v| {
@@ -531,6 +573,8 @@ pub fn run_window(files: Vec<str>) -> u8 needs { std.sys.Fs, Cut, Win, ui.Window
                 r.invalidate_all()
             }
         }
+        finish_leaving(mut s)
+        if s.quit { break }
         if s.playing {
             let at = s.project.frame_at(std.num.max(Cut.playhead(), 0))
             if at >= s.total { pause(mut s); s.head = s.total; r.invalidate_all() }
@@ -564,6 +608,7 @@ pub fn run_window(files: Vec<str>) -> u8 needs { std.sys.Fs, Cut, Win, ui.Window
                     initial_size: ui.app.Size { w: 1180.0, h: 760.0 }
                     min: .Some(ui.app.Size { w: 900.0, h: 560.0 })
                 } })
+                sh.on_close(Msg.Close)
                 if s.playing { sh.every("play", std.time.millis(8), Msg.Tick) }
                 else if !(s.job is .None) || s.queue.len() > 0 || !(s.asking is .None) { sh.every("work", std.time.millis(60), Msg.Tick) }
             },

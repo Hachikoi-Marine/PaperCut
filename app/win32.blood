@@ -68,6 +68,10 @@ pub const W_UI: u64 = 2
 pub const W_SEQ: u64 = 3
 /// A newer version found on GitHub, or 0.
 pub const W_UPDATE: u64 = 4
+/// How the last check for updates went: 0 no answer yet, 1 fine, 2 it failed.
+pub const W_CHECK: u64 = 5
+/// 1 while an update or uninstall closes the window: no questions then, the session keeps the edit.
+pub const W_CLOSING: u64 = 6
 /// Your own shared words start here.
 pub const W_APP: u64 = 16
 pub const BLOCK_BYTES: u64 = 32768
