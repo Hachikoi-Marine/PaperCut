@@ -24,6 +24,8 @@ public static class T {
   [DllImport("user32")] public static extern uint GetDpiForWindow(IntPtr h);
   [DllImport("user32")] public static extern IntPtr GetClassLongPtr(IntPtr h, int i);
   [DllImport("user32")] public static extern bool SetProcessDpiAwarenessContext(IntPtr c);
+  public struct P { public int X, Y; }
+  [DllImport("user32")] public static extern bool ClientToScreen(IntPtr h, ref P p);
   public static IntPtr Wait(string c, string t){ for(int i=0;i<100;i++){ var h=FindWindow(c,t); if(h!=IntPtr.Zero) return h; Thread.Sleep(100);} throw new Exception("no window: "+t); }
   public static void Click(IntPtr h,double x,double y){ double s=GetDpiForWindow(h)/96.0; var p=(IntPtr)(((int)(y*s)<<16)|((int)(x*s)&0xFFFF)); PostMessage(h,0x200,IntPtr.Zero,p); Thread.Sleep(60); PostMessage(h,0x201,(IntPtr)1,p); Thread.Sleep(60); PostMessage(h,0x202,IntPtr.Zero,p); Thread.Sleep(350); }
 }
@@ -55,7 +57,7 @@ try {
   Check 'Start menu entry points to it' ((New-Object -ComObject WScript.Shell).CreateShortcut($lnk).TargetPath -eq $app)
   Check 'listed under installed apps' ((Get-ItemProperty "$cv\Uninstall\$file Test").UninstallString -eq "`"$app`" --uninstall")
   Check 'the publisher is shown' ((Get-ItemProperty "$cv\Uninstall\$file Test").Publisher -eq (About PUBLISHER) -and (Get-Item $app).VersionInfo.CompanyName -eq (About PUBLISHER))
-  $set="$Out\local\Programs\$file\settings.json"; Set-Content $set '{"note":"mine"}'
+  $set="$Out\local\Programs\$file\settings.json"; Set-Content $set '{"note":"mine","tips":false}'
   Check 'the right number of copies running' (Until { @(Ours).Count -eq $copies })
 
   # Update while it is running.
@@ -66,20 +68,24 @@ try {
   Check 'updating keeps your settings' ((Get-Content $set -Raw | ConvertFrom-Json).note -eq 'mine')
 
   # A newer release appears.
-  function Found { $m=[IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting("Local\${file}Block Test"); $v=$m.CreateViewAccessor(0,4096,'Read'); $n=$v.ReadUInt32(16); $v.Dispose(); $m.Dispose(); $n }
-  function OpenOffer { if($tray){ [void][T]::PostMessage([T]::Wait("$name host Test",$null),0x8010,[IntPtr]::Zero,[IntPtr]0x405) }else{ [void](Launch $app '--update') }; $o=[T]::Wait('BloodUiWindowClass',"$name update Test"); Start-Sleep -Milliseconds 900; $o }
-  function OfferShot($n){ $q=Ours | Where-Object MainWindowTitle -eq "$name update Test"; & "$PSScriptRoot\shot.ps1" -ProcId $q.Id -Out "$Out\$n" }
-  Start-Sleep -Milliseconds 1500; Check 'an older release is not offered' ((Found) -eq 0)
-  Release '99.1.2' $hash; [void](Launch $app '--check'); Check 'a newer release is noticed' (Until { (Found) -eq 99*1048576+1024+2 })
-  Start-Sleep -Milliseconds 300; $w=[T]::Wait('BloodUiWindowClass',"$name Test"); $q=Ours | Where-Object MainWindowHandle -eq $w; & "$PSScriptRoot\shot.ps1" -ProcId $q.Id -Out "$Out\app-update"
-  $o=OpenOffer; OfferShot 'offer'; [T]::Click($o,165,374)
-  Check 'Later is remembered' (Until { (Get-Content "$Out\local\Programs\$file\skipped-update.txt" -ErrorAction SilentlyContinue) -eq '99.1.2' })
-  $before=@(Ours).Id; Release '99.1.2' ('0'*64); $o=OpenOffer; [T]::Click($o,250,374); Start-Sleep -Milliseconds 1500; OfferShot 'damaged'
-  Check 'a download that does not match is refused and deleted' (-not (Test-Path "$Out\temp\$file-Update.exe") -and @($before | Where-Object { $_ -notin @(Ours).Id }).Count -eq 0)
-  [void][T]::PostMessage($o,0x10,[IntPtr]::Zero,[IntPtr]::Zero); [void](Until { [T]::FindWindow('BloodUiWindowClass',"$name update Test") -eq [IntPtr]::Zero })
-  # The offer opens for one release, then a newer one comes out: Update must install the newer one.
-  Release '99.1.2' ('0'*64); $o=OpenOffer; Release '99.1.3' $hash; [T]::Click($o,250,374)
-  Check 'Update installs the newest one and reopens it' (Until { $now=@(Ours).Id; @($now | Where-Object { $_ -in $before }).Count -eq 0 -and $now.Count -eq $copies -and [T]::FindWindow('BloodUiWindowClass',"$name Test") -ne [IntPtr]::Zero })
+  Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+  # The update button, by what it says right now.
+  function Button($like){
+    $w=[T]::FindWindow('BloodUiWindowClass',"$name Test"); if($w -eq [IntPtr]::Zero){ return }
+    try { [Windows.Automation.AutomationElement]::FromHandle($w).FindAll('Descendants',[Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -like $like -and $_.Current.ControlType.ProgrammaticName -eq 'ControlType.Button' } | Select-Object -First 1 } catch {}
+  }
+  function Press($like){ $b=Button $like; $r=$b.Current.BoundingRectangle; $w=[T]::FindWindow('BloodUiWindowClass',"$name Test"); $p=New-Object T+P; [void][T]::ClientToScreen($w,[ref]$p); $k=[T]::GetDpiForWindow($w)/96.0; [T]::Click($w,($r.X+$r.Width/2-$p.X)/$k,($r.Y+$r.Height/2-$p.Y)/$k) }
+  function AppShot($n){ $q=Ours | Where-Object MainWindowTitle -eq "$name Test" | Select-Object -First 1; & "$PSScriptRoot\shot.ps1" -ProcId $q.Id -Out "$Out\$n" }
+  Check 'an older release is not offered' (Until { Button 'Check for updates' })
+  Press 'Check for updates'; Check 'it says when there is nothing newer' (Until { Button 'Up to date' }); AppShot 'newest'
+  Release '99.1.2' ('0'*64); Press 'Up to date'
+  Check 'the button turns into the update' (Until { Button 'Update to 99.1.2' }); AppShot 'offer'
+  $before=@(Ours).Id; Press 'Update to 99.1.2'; Start-Sleep -Milliseconds 1500; AppShot 'damaged'
+  Check 'a download that does not match is refused and deleted' ((Until { Button 'Update to 99.1.2' }) -and -not (Test-Path "$Out\temp\$file-Update.exe") -and @($before | Where-Object { $_ -notin @(Ours).Id }).Count -eq 0)
+  # An even newer one came out in the meantime: that is the one to install.
+  Release '99.1.3' $hash; Press 'Update to 99.1.2'
+  Check 'one press installs the newest one and reopens it' (Until { $now=@(Ours).Id; @($now | Where-Object { $_ -in $before }).Count -eq 0 -and $now.Count -eq $copies -and [T]::FindWindow('BloodUiWindowClass',"$name Test") -ne [IntPtr]::Zero })
+  Check 'and offers the next one by itself' (Until { Button 'Update to 99.1.3' })
   Check 'your settings are kept' ((Get-Content $set -Raw | ConvertFrom-Json).note -eq 'mine' -and -not (Startup))
 
   $m="$Out\local\Programs\$file\media\0123456789abcdef"; New-Item -ItemType Directory $m,"$m\..\export" -Force | Out-Null; foreach($f in "$m\edit.mkv","$m\ok","$m\..\export\part0.mp4"){ Set-Content $f 'x' }

@@ -2,7 +2,7 @@
 /// this is the only place to change the version.
 namespace papercut
 
-pub const VERSION: str = "0.1.2"
+pub const VERSION: str = "0.1.3"
 pub const NAME: str = "Paper Cut"
 /// The program is FILE.exe, installed in a folder called FILE. Letters, digits and - only.
 pub const FILE: str = "PaperCut"

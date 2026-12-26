@@ -27,11 +27,3 @@ fn pill(on: bool) -> ui.Style {
         color: .Some(rgb(if on { 0xFFFFFF } else { INK_RGB }))
     }
 }
-
-fn quiet() -> ui.Style {
-    ui.Style {
-        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
-        radius: 8.0, pad: ui.Insets.xy(12.0, 8.0)
-        bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(0x232327)), color: .Some(rgb(MUTED_RGB))
-    }
-}

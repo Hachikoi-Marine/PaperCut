@@ -18,37 +18,13 @@ pub fn other_window() -> bool needs { Win, std.Unsafe } {
     w != 0
 }
 
-pub fn opened() needs { Win, std.Unsafe } { wr(SHARED, W_UI, Win.thread_id()); if is_installed() { run_self("--check") } }
+pub fn opened() needs { Win, std.Unsafe } { wr(SHARED, W_UI, Win.thread_id()) }
 /// True when the installer closes the window.
 pub fn closing_quietly() -> bool needs { Win, std.Unsafe } { rd(SHARED, W_CLOSING) != 0 }
 pub fn closed() needs { Win, std.Unsafe } { wr(SHARED, W_UI, 0) }
 
-/// Picks up a new version that the check found.
-pub fn check_update(mut s: State) -> bool needs { Win, std.Unsafe } {
-    let v = newer(rd(SHARED, W_UPDATE))
-    let changed = v != s.update
-    s.update = v
-    if !s.checking { return changed }
-    let answer = rd(SHARED, W_CHECK)
-    if answer == 0 { return changed }
-    s.checking = false
-    s.note = if answer == 2 { "Couldn't check for updates. Are you online?" } else if v != 0 { "Version ${version_text(v)} is available" } else { "You have the newest version" }
-    s.bad = answer == 2
-    s.exported = ""
-    true
-}
-
-/// The "Check for updates" button.
-pub fn ask_update(mut s: State) needs { Win, std.Unsafe } {
-    wr(SHARED, W_CHECK, 0)
-    s.checking = true
-    s.note = "Checking for updates..."
-    s.bad = false
-    s.exported = ""
-    run_self("--check")
-}
+/// Whether to look for a newer version when the window opens.
+pub fn looks_for_updates() -> bool needs { Win, std.Unsafe } { is_installed() }
 
 /// Says what went wrong when there is no window.
 pub fn report(text: str) needs { std.sys.Fs, Win, std.Unsafe } { let _ = std.sys.write_text("${data_dir()}render-error.txt", text) ?? () }
-
-pub const START_HINT: str = "Drop a video here or click Import. Anything ffmpeg can read works."

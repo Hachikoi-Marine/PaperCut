@@ -1,8 +1,8 @@
 """Uses the real Linux program the way a person would: python3 linux/test.py APPIMAGE OUT_FOLDER
 
-Needs an X11 display, xdotool and a D-Bus session.
+Needs an X11 display, xdotool, python-xlib, curl and a D-Bus session.
 """
-import json, os, pathlib, re, subprocess, sys, time
+import hashlib, json, os, pathlib, re, shutil, subprocess, sys, time
 app, out = pathlib.Path(sys.argv[1]).resolve(), pathlib.Path(sys.argv[2]).resolve()
 out.mkdir(parents=True, exist_ok=True)
 subprocess.run([app, "--appimage-extract"], cwd=out, check=True, stdout=subprocess.DEVNULL)
@@ -47,6 +47,10 @@ try:
     x("key", "i"); x("key", "--repeat", 2, "shift+Right"); x("key", "o"); x("key", "ctrl+x"); until("cuts a section", lambda: sum(lens()) == 160)
     x("key", "End"); x("key", "ctrl+v"); until("pastes it", lambda: sum(lens()) == 180)
     before = sum(sound()); x("key", "ctrl+i"); until("imports through the dialog", lambda: sum(sound()) > before)
+    n = len(lens()); notes = out / "notes.txt"; notes.write_text("no media")
+    subprocess.run([sys.executable, pathlib.Path(__file__).with_name("drop.py"), win, notes, out / "two é.webm", out / "one.mp4"], check=True, timeout=30)
+    until("takes dropped files, but not a text file", lambda: len(lens()) == n + 2)
+    x("key", "ctrl+z"); x("key", "ctrl+z"); until("which can be undone", lambda: len(lens()) == n)
     x("key", "Home"); x("key", "space"); time.sleep(1.5); shot("playing"); x("key", "space")
     x("key", "Home"); shot("edited")
 finally:
@@ -64,3 +68,22 @@ print("ok   exports every frame:", frames)
 assert subprocess.run([app, "--render", session], env=env, capture_output=True).returncode == 2
 r = subprocess.run([app, "--render", session, out / "no.mp4"], env=env, capture_output=True, text=True); assert r.returncode == 3 and "nothing to export" in r.stderr, r
 print("ok   refuses a wrong command and an empty project")
+
+# A newer release: the button has to download it, put it in the AppImage's place and start it.
+feed = out / "feed"; feed.mkdir(); mine = out / "my copy.AppImage"; shutil.copy2(app, mine)
+new = feed / "PaperCut-x86_64.AppImage"; new.write_bytes(app.read_bytes() + b"newer"); sha = lambda f: hashlib.sha256(f.read_bytes()).hexdigest()
+def release(v, digest): (feed / "latest.json").write_text(json.dumps({"tag_name": "v" + v, "assets": [{"name": new.name, "size": new.stat().st_size, "digest": "sha256:" + digest}]}))
+env = {**env, "PAPERCUT_TEST": "1", "PAPERCUT_TEST_FEED": feed.as_uri() + "/"}; env.pop("APPIMAGE_EXTRACT_AND_RUN")
+def window():
+    r = subprocess.run(["xdotool", "search", "--onlyvisible", "--name", "^Paper Cut"], capture_output=True, text=True).stdout.split(); return r[0] if r else ""
+release("99.1.2", "0" * 64); old = sha(mine); p = subprocess.Popen([mine], env=env, stdout=log.open("a"), stderr=subprocess.STDOUT)
+until("opens again", window); time.sleep(3); shot("update"); x("mousemove", 1025, 744, "click", 1); time.sleep(4); shot("damaged")
+assert p.poll() is None and sha(mine) == old and not (out / "my copy.AppImage.new").exists(); print("ok   refuses a damaged update")
+release("99.1.3", sha(new)); x("mousemove", 1025, 744, "click", 1)
+end = time.time() + 40
+while p.poll() is None and time.time() < end: time.sleep(.2)
+if p.poll() is None: shot("failed"); sys.exit("FAIL the update didn't restart it\n" + log.read_text()[-2000:])
+assert sha(mine) == sha(new) and os.access(mine, os.X_OK); print("ok   replaces the AppImage")
+while not window() and time.time() < end: time.sleep(.2)
+time.sleep(2); shot("updated"); assert window(), "it didn't open again"; print("ok   opens the new one by itself")
+subprocess.run(["pkill", "-x", "papercut"])

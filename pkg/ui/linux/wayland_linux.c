@@ -66,6 +66,7 @@ typedef struct WlClipOffer {
     struct wl_data_offer *offer;
     char                  mime[WL_CLIP_MIME_CAP];
     int                   rank;
+    bool                  uris;
 } WlClipOffer;
 
 typedef struct WlClipState {
@@ -78,6 +79,7 @@ typedef struct WlClipState {
     char                           sel_mime[WL_CLIP_MIME_CAP];
     int                            sel_rank;
     struct wl_data_offer          *dnd_offer;
+    bool                           dnd_uris;
     WlClipOffer                    pending_offers[WL_CLIP_PENDING_CAP];
     uint32_t                       last_serial;
     bool                           has_serial;
@@ -201,6 +203,7 @@ static void wl_clip_offer_ev(void *d, struct wl_data_offer *offer, const char *m
     if (!cs || !offer || !mime) return;
     for (uint32_t i = 0u; i < WL_CLIP_PENDING_CAP; i++) {
         if (cs->pending_offers[i].offer == offer) {
+            if (strcmp(mime, "text/uri-list") == 0) cs->pending_offers[i].uris = true;
             wl_clip_record_mime(cs->pending_offers[i].mime, WL_CLIP_MIME_CAP, &cs->pending_offers[i].rank, mime);
             return;
         }
@@ -254,9 +257,12 @@ static void wl_clip_dd_enter(void *d, struct wl_data_device *dev, uint32_t ser, 
     if (!cs) { if (id) wl_data_offer_destroy(id); return; }
     if (cs->dnd_offer && cs->dnd_offer != id) wl_data_offer_destroy(cs->dnd_offer);
     cs->dnd_offer = id;
+    cs->dnd_uris = false;
     if (id) {
+        // Changed for Paper Cut: files are welcome.
+        for (uint32_t i = 0u; i < WL_CLIP_PENDING_CAP; i++) if (cs->pending_offers[i].offer == id) cs->dnd_uris = cs->pending_offers[i].uris && papercut_dropped;
         (void)wl_clip_take_pending(cs, id, NULL, NULL);
-        wl_data_offer_accept(id, ser, NULL);
+        wl_data_offer_accept(id, ser, cs->dnd_uris ? "text/uri-list" : NULL);
     }
 }
 
@@ -271,7 +277,33 @@ static void wl_clip_dd_leave(void *d, struct wl_data_device *dev) {
 static void wl_clip_dd_motion(void *d, struct wl_data_device *dev, uint32_t tm, wl_fixed_t x, wl_fixed_t y) {
     (void)d; (void)dev; (void)tm; (void)x; (void)y;
 }
-static void wl_clip_dd_drop(void *d, struct wl_data_device *dev) { (void)d; (void)dev; }
+// Added for Paper Cut: reads the addresses of the dropped files. The other program gets a second to send them.
+static void wl_clip_dd_drop(void *d, struct wl_data_device *dev) {
+    (void)dev;
+    WlClipState *cs = (WlClipState *)d;
+    if (!cs || !cs->dnd_offer) return;
+    int fds[2];
+    if (cs->dnd_uris && pipe(fds) == 0) {
+        for (int i = 0; i < 2; i++) (void)fcntl(fds[i], F_SETFD, FD_CLOEXEC);
+        (void)fcntl(fds[0], F_SETFL, O_NONBLOCK);
+        wl_data_offer_receive(cs->dnd_offer, "text/uri-list", fds[1]);
+        close(fds[1]);
+        (void)wl_display_flush(cs->owner->wl_dpy);
+        char *got = NULL; size_t len = 0u, cap = 0u; bool eof = false;
+        for (uint64_t end = mono_ns() + 1000000000uLL; !eof && mono_ns() < end && len < 1048576u;) {
+            struct pollfd p = { .fd = fds[0], .events = POLLIN };
+            if (poll(&p, 1, 50) <= 0) continue;
+            if (cap - len < 4096u) { char *b = realloc(got, cap + 65536u); if (!b) break; got = b; cap += 65536u; }
+            ssize_t n = read(fds[0], got + len, cap - len);
+            if (n > 0) len += (size_t)n; else if (n == 0) eof = true; else if (errno != EINTR && errno != EAGAIN) break;
+        }
+        close(fds[0]);
+        if (eof && len > 0u) papercut_dropped(got, len);
+        free(got);
+    }
+    wl_data_offer_destroy(cs->dnd_offer);
+    cs->dnd_offer = NULL;
+}
 
 static void wl_clip_dd_selection(void *d, struct wl_data_device *dev, struct wl_data_offer *id) {
     (void)dev;

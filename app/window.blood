@@ -52,8 +52,7 @@ pub struct State {
     picture: ui.ImageId = ui.ImageId.none()
     pic_w: i64 = 960
     pic_h: i64 = 540
-    update: u32 = 0
-    checking: bool = false
+    up: Upgrade = Upgrade {}
 }
 
 pub enum Msg {
@@ -64,7 +63,7 @@ pub enum Msg {
     MarkIn, MarkOut, Unmark
     AddTrack, DropTrack(u64), MuteTrack(u64)
     Touch(Touch), Slide(f32), ZoomAt(f32, f32), ZoomAll
-    Cancel, CleanUp, Reveal, Help, Allow, Again, Sure, SaveFirst, Close, Back, Update, Check, Tick
+    Cancel, CleanUp, Reveal, Help, Allow, Again, Sure, SaveFirst, Close, Back, Update, Tick
 }
 
 /// Remembers the edit as it is, for Undo.
@@ -264,8 +263,7 @@ fn on(mut s: State, move msg: Msg) needs { std.sys.Fs, Cut, Win, std.Unsafe } {
         .Help => { s.help = true }
         .Allow => if allow_saving(mut s) { s.settings.allowed = true; let _ = save_settings(s.settings) }
         .Again => if std.mem.replace(mut s.blocked, .None) is .Some(b) { on(mut s, if b.kind == ASK_SAVE { Msg.SaveAs } else { Msg.Export }) }
-        .Update => run_self("--update")
-        .Check => if !s.checking { ask_update(mut s) }
+        .Update => press_update(mut s)
     }
 }
 
@@ -381,7 +379,7 @@ fn details(s: State, mut v: ui.View<Msg>) {
                 if chosen_video(s) && !c.mute { option(mut v, "sep", "Separate audio", false, .Separate) }
             }
         } else {
-            v.text("hint", if s.total == 0 { START_HINT } else { "Click a clip to choose it. Drag its ends to trim. Hold Shift and drag to mark a section." }, muted)
+            v.text("hint", if s.total == 0 { "Drop a video here or click Import. Anything ffmpeg can read works." } else { "Click a clip to choose it. Drag its ends to trim. Hold Shift and drag to mark a section." }, muted)
         }
     }
 }
@@ -435,7 +433,6 @@ pub fn draw(s: State, mut v: ui.View<Msg>) needs { Cut } {
                 let name = if s.file.is_empty() { NAME } else { stem(file_name(s.file)) }
                 v.text("name", if s.saved || s.file.is_empty() { name } else { "$name (not saved)" }, v.style(words(13.0, ui.FACE_SEMIBOLD, INK_RGB)))
                 v.space()
-                if s.update != 0 { tool(mut v, "update", "Update to ${version_text(s.update)}", true, .Update) }
                 tool(mut v, "help", "Shortcuts", true, .Help)
                 v.button_styled("export", "Export", v.style(pill(s.total > 0)), .Export)
             }
@@ -476,7 +473,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) needs { Cut } {
                 v.space()
                 if s.project.w > 0 { v.text("size", "${s.project.w} × ${s.project.h}, ${rate_text(s.project)} fps", muted) }
                 v.text("version", "Version $VERSION", muted)
-                if s.job is .None && s.update == 0 { option(mut v, "check", "Check for updates", false, .Check) }
+                option(mut v, "update", up_label(s.up), s.up.found.version != 0, .Update)
                 if s.job is .None { option(mut v, "clean", "Clean up", false, .CleanUp) }
             }
         }
@@ -575,13 +572,14 @@ pub fn run_window(files: Vec<str>) -> u8 needs { std.sys.Fs, Cut, Win, ui.Window
     defer r.close()
     r.set_idle_wait_ms(100)
     opened()
+    if looks_for_updates() { begin_check(mut s, true, false) }
     let pixels: Vec<u8> = []
     let shown: i64 = -1
     let first = true
     let droppable = false
     let going = true
     while going {
-        if check_update(mut s) { r.invalidate_all() }
+        if step_update(mut s) { r.invalidate_all() }
         if work(mut s) { r.invalidate_all() }
         if s.asking is .Some(kind) {
             let buf: Vec<u8> = []

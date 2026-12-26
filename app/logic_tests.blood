@@ -21,13 +21,25 @@ test "versions sort by age and anything odd is refused" {
 
 test "a release needs a version and the setup file's fingerprint" {
     let hash = "5828d999f4adc5f3ddc609196c042f0338174e5e0325549c0576dcda13018a9a"
-    let good = "{\"id\":7,\"tag_name\":\"v0.4.1\",\"draft\":false,\"assets\":[{\"name\":\"LICENSE\",\"digest\":null},{\"name\":\"${setup_file()}\",\"size\":3,\"digest\":\"sha256:$hash\"}]}"
-    let found = read_release(good) ?? (0, "")
-    assert version_text(found.0) == "0.4.1"
-    assert found.1 == hash
-    assert read_release(good.replace("sha256:", "md5:")) is .None
-    assert read_release(good.replace("${setup_file()}", "other.exe")) is .None
-    assert read_release(good.replace("v0.4.1", "nightly")) is .None
-    assert read_release("{\"message\":\"API rate limit exceeded\"}") is .None
-    assert read_release("") is .None
+    let good = "{\"id\":7,\"tag_name\":\"v0.4.1\",\"draft\":false,\"assets\":[{\"name\":\"LICENSE\",\"digest\":null},{\"name\":\"$UPDATE_FILE\",\"size\":3,\"digest\":\"sha256:$hash\"}]}"
+    let found = read_release(good, UPDATE_FILE) ?? Found {}
+    assert version_text(found.version) == "0.4.1"
+    assert found.digest == hash && found.size == 3
+    assert read_release(good.replace("sha256:", "md5:"), UPDATE_FILE) is .None
+    assert read_release(good, "other.exe") is .None
+    assert read_release(good.replace("v0.4.1", "nightly"), UPDATE_FILE) is .None
+    assert read_release("{\"message\":\"API rate limit exceeded\"}", UPDATE_FILE) is .None
+    assert read_release("", UPDATE_FILE) is .None
+}
+
+test "the update button says what happens" {
+    let u = Upgrade { found: Found { version: parse_version("9.8.7") ?? 0 } }
+    assert up_label(u) == "Check for updates"
+    u.stage = .Ready
+    assert up_label(u) == "Update to 9.8.7"
+    u.stage = .Loading
+    u.percent = 42
+    assert up_label(u) == "Downloading 42%"
+    u.stage = .Newest
+    assert up_label(u) == "Up to date"
 }

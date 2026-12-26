@@ -6,12 +6,18 @@ pub extern service Win {
     fn where(what: i32, mut out: [u8]) -> i64 = "papercut_where"
     fn only() -> i32 = "papercut_only"
     fn say(text: [u8]) = "papercut_say"
-    fn browse(url: [u8]) = "papercut_browse"
+    fn env(name: [u8], mut out: [u8]) -> i64 = "papercut_env"
+    fn replace_self(file: [u8]) -> i32 = "papercut_replace_self"
 }
 
+fn room() -> Vec<u8> { let b: Vec<u8> = []; for _ in 0..4096u64 { b.push(0) }; b }
+fn env_text(name: str) -> str needs { Win } {
+    let b = room()
+    let n = Win.env(raw(name), mut b)
+    std.text.from_utf8_slice(b.view_of()[0..std.num.max(n, 0).to_u64()]) ?? ""
+}
 fn place(what: i32) -> str needs { Win } {
-    let b: Vec<u8> = []
-    for _ in 0..4096u64 { b.push(0) }
+    let b = room()
     let n = Win.where(what, mut b)
     std.text.from_utf8_slice(b.view_of()[0..std.num.max(n, 0).to_u64()]) ?? ""
 }
@@ -35,10 +41,23 @@ pub fn opened() needs { Win, std.Unsafe } {}
 pub fn closing_quietly() -> bool needs { Win, std.Unsafe } { false }
 pub fn closed() needs { Win, std.Unsafe } {}
 
-// The AppImage doesn't update itself, so the button opens the page with the newest one.
-pub fn ask_update(mut s: State) needs { Win, std.Unsafe } { Win.browse(raw("https://github.com/$REPO/releases/latest")) }
-pub fn check_update(mut s: State) -> bool needs { Win, std.Unsafe } { false }
-pub fn run_self(what: str) needs { Win, std.Unsafe } {}
-pub fn version_text(v: u32) -> str { "$v" }
+/// The file every release must have attached, under exactly this name.
+pub const UPDATE_FILE: str = "PaperCut-x86_64.AppImage"
 
-pub const START_HINT: str = "Import a video to start. Anything ffmpeg can read works."
+/// The AppImage this runs from, or "" when the program was started some other way.
+fn appimage() -> str needs { Win, std.Unsafe } { env_text("APPIMAGE") }
+pub fn looks_for_updates() -> bool needs { Win, std.Unsafe } { !appimage().is_empty() }
+
+/// Tests point this at a folder of their own.
+pub fn update_feed() -> str needs { Win, std.Unsafe } { if env_text("PAPERCUT_TEST").is_empty() { "" } else { env_text("PAPERCUT_TEST_FEED") } }
+
+/// Next to the AppImage, so that it can take its place in one step.
+pub fn update_place() -> str needs { Win, std.Unsafe } { let a = appimage(); if a.is_empty() { "${data_dir()}$UPDATE_FILE" } else { "$a.new" } }
+
+/// Puts the new AppImage in place of this one and starts it once this one has closed.
+pub fn install_update(mut s: State, file: str) -> str needs { Win, std.Unsafe } {
+    if appimage().is_empty() { return "Only the AppImage can update itself." }
+    if Win.replace_self(raw(file)) == 0 { return "Couldn't replace ${appimage()}. Is its folder writable?" }
+    s.quit = true
+    ""
+}

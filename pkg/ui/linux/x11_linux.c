@@ -35,6 +35,7 @@ static inline void x11_repeat_record_release(
     }
 }
 
+static void x11_drop_accept(LinuxShell *s);
 UI_LINUX_INTERNAL void configure_x11_window_size(LinuxShell *s) {
     if (!s || s->kind != UI_SURFACE_XCB || !s->xcb || !s->xwin) return;
     float es = effective_scale(s);
@@ -1128,6 +1129,7 @@ UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
         }
     }
     x11_set_identity(s);
+    if (!s->is_panel && !override_redirect) x11_drop_accept(s);
     if (ui_shell_core_is_visible(&s->core)) xcb_map_window(s->xcb, s->xwin);
     xcb_flush(s->xcb);
     UiSurface sd = { .kind = UI_SURFACE_XCB, .display = s->xcb, .xcb_window = s->xwin };
@@ -1156,6 +1158,65 @@ static uint32_t x11_pointer_mods(const LinuxShell *s, uint16_t state) {
          | ((mods & XCB_MOD_MASK_4) ? MOD_SUPER : 0u);
 }
 
+// Added for Paper Cut: files dropped on the window (the XDND protocol, version 5).
+static struct { xcb_window_t win, source; xcb_atom_t aware, enter, position, status, leave, drop, finished, selection, list, copy, uris, prop; bool ok; } g_xdnd;
+
+static void x11_drop_accept(LinuxShell *s) {
+    if (!papercut_dropped) return;
+    g_xdnd.win = s->xwin;
+    g_xdnd.aware = intern(s->xcb, "XdndAware"); g_xdnd.enter = intern(s->xcb, "XdndEnter"); g_xdnd.position = intern(s->xcb, "XdndPosition");
+    g_xdnd.status = intern(s->xcb, "XdndStatus"); g_xdnd.leave = intern(s->xcb, "XdndLeave"); g_xdnd.drop = intern(s->xcb, "XdndDrop");
+    g_xdnd.finished = intern(s->xcb, "XdndFinished"); g_xdnd.selection = intern(s->xcb, "XdndSelection"); g_xdnd.list = intern(s->xcb, "XdndTypeList");
+    g_xdnd.copy = intern(s->xcb, "XdndActionCopy"); g_xdnd.uris = intern(s->xcb, "text/uri-list"); g_xdnd.prop = intern(s->xcb, "BLOOD_UI_DROP");
+    uint32_t version = 5u;
+    xcb_change_property(s->xcb, XCB_PROP_MODE_REPLACE, s->xwin, g_xdnd.aware, XCB_ATOM_ATOM, 32, 1, &version);
+}
+
+static void x11_drop_tell(LinuxShell *s, xcb_atom_t type, uint32_t flags, uint32_t d2, uint32_t d4) {
+    xcb_client_message_event_t m = { .response_type = XCB_CLIENT_MESSAGE, .format = 32, .window = g_xdnd.source, .type = type };
+    m.data.data32[0] = s->xwin; m.data.data32[1] = flags; m.data.data32[2] = d2; m.data.data32[4] = d4;
+    xcb_send_event(s->xcb, 0, g_xdnd.source, XCB_EVENT_MASK_NO_EVENT, (const char *)&m);
+    xcb_flush(s->xcb);
+}
+
+static bool x11_drop_message(LinuxShell *s, const xcb_client_message_event_t *cm) {
+    if (!g_xdnd.win || cm->window != g_xdnd.win || cm->format != 32) return false;
+    const uint32_t *d = cm->data.data32;
+    if (cm->type == g_xdnd.enter) {
+        g_xdnd.source = d[0]; g_xdnd.ok = false;
+        for (int i = 2; i < 5; i++) if (d[i] == g_xdnd.uris) g_xdnd.ok = true;
+        if (d[1] & 1u) {
+            xcb_get_property_reply_t *r = xcb_get_property_reply(s->xcb, xcb_get_property(s->xcb, 0, d[0], g_xdnd.list, XCB_ATOM_ATOM, 0u, 1024u), NULL);
+            if (r && r->format == 32u) {
+                const xcb_atom_t *a = xcb_get_property_value(r); int n = xcb_get_property_value_length(r) / 4;
+                for (int i = 0; i < n; i++) if (a[i] == g_xdnd.uris) g_xdnd.ok = true;
+            }
+            free(r);
+        }
+    } else if (cm->type == g_xdnd.position && d[0] == g_xdnd.source) {
+        x11_drop_tell(s, g_xdnd.status, g_xdnd.ok ? 3u : 2u, 0u, g_xdnd.ok ? g_xdnd.copy : XCB_ATOM_NONE);
+    } else if (cm->type == g_xdnd.leave) {
+        g_xdnd.source = 0u; g_xdnd.ok = false;
+    } else if (cm->type == g_xdnd.drop && d[0] == g_xdnd.source) {
+        if (g_xdnd.ok) { xcb_convert_selection(s->xcb, s->xwin, g_xdnd.selection, g_xdnd.uris, g_xdnd.prop, d[2]); xcb_flush(s->xcb); }
+        else x11_drop_tell(s, g_xdnd.finished, 0u, XCB_ATOM_NONE, 0u);
+    } else return false;
+    return true;
+}
+
+static bool x11_drop_arrived(LinuxShell *s, const xcb_selection_notify_event_t *sn) {
+    if (!g_xdnd.win || sn->requestor != g_xdnd.win || sn->selection != g_xdnd.selection) return false;
+    bool got = false;
+    if (sn->property != XCB_ATOM_NONE) {
+        xcb_get_property_reply_t *r = xcb_get_property_reply(s->xcb, xcb_get_property(s->xcb, 1, s->xwin, sn->property, XCB_GET_PROPERTY_TYPE_ANY, 0u, 1u << 20), NULL);
+        if (r && r->format == 8u && xcb_get_property_value_length(r) > 0) { papercut_dropped(xcb_get_property_value(r), (size_t)xcb_get_property_value_length(r)); got = true; }
+        free(r);
+    }
+    x11_drop_tell(s, g_xdnd.finished, got ? 1u : 0u, got ? g_xdnd.copy : XCB_ATOM_NONE, 0u);
+    g_xdnd.source = 0u; g_xdnd.ok = false;
+    return true;
+}
+
 UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
     X11ClipState *cs = x11_clip_find(s);
     xcb_generic_event_t *ev;
@@ -1165,7 +1226,8 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
         bool synthetic = (ev->response_type & 0x80u) != 0u;
         if (type == XCB_CLIENT_MESSAGE) {
             const xcb_client_message_event_t *cm = (const xcb_client_message_event_t *)ev;
-            if (s->wm_protocols != XCB_ATOM_NONE && s->wm_delete != XCB_ATOM_NONE
+            if (x11_drop_message(s, cm)) {
+            } else if (s->wm_protocols != XCB_ATOM_NONE && s->wm_delete != XCB_ATOM_NONE
                 && cm->type == s->wm_protocols && cm->data.data32[0] == s->wm_delete) {
                 ui_linux_push(s, (HostEvent){ .kind = EV_QUIT, .t_ns = mono_ns() });
             }
@@ -1240,7 +1302,8 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
             x11_clip_handle_request(s, cs, (const xcb_selection_request_event_t *)ev);
         } else if (type == XCB_SELECTION_NOTIFY) {
             const xcb_selection_notify_event_t *sn = (const xcb_selection_notify_event_t *)ev;
-            if (cs && cs->reading && sn->selection == cs->atom_clipboard && sn->requestor == s->xwin && sn->target == cs->read_target) {
+            if (x11_drop_arrived(s, sn)) {
+            } else if (cs && cs->reading && sn->selection == cs->atom_clipboard && sn->requestor == s->xwin && sn->target == cs->read_target) {
                 if (sn->property == XCB_ATOM_NONE) {
                     cs->read_done = true;
                     cs->read_ok = false;

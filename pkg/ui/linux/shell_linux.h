@@ -285,6 +285,8 @@ static inline void ui_linux_scrub(uint8_t *buf, size_t len) {
 
 // Core dispatcher helpers (shell_linux.c).
 UI_LINUX_INTERNAL uint64_t mono_ns(void);
+// Added for Paper Cut: gets the text/uri-list of files dropped on a window, if the program has it.
+extern void papercut_dropped(const char *uris, size_t len) __attribute__((weak));
 #if UI_LINUX_HAS_TEXT_INPUT
 UI_LINUX_INTERNAL bool     ui_linux_push_locked(LinuxShell *s, HostEvent ev);
 #endif

@@ -5,7 +5,7 @@ set -eu
 cd "$(dirname "$0")/.."
 out=$(realpath -m "${1:-build/papercut}")
 rm -rf build/linux && mkdir -p build/linux/app "$(dirname "$out")"
-for f in about edit edit_tests project project_tests native work timeline window style settings; do cp "app/$f.blood" build/linux/app/; done
+for f in about release edit edit_tests project project_tests native work timeline window style settings; do cp "app/$f.blood" build/linux/app/; done
 cp app/media.c app/host.h linux/app/* build/linux/app/
 version=$(sed -n 's/^pub const VERSION: str = "\(.*\)"/\1/p' app/about.blood)
 sed -i "s/version: \".*\"/version: \"$version\"/" build/linux/app/package.blood

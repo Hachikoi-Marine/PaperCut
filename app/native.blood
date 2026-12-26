@@ -27,6 +27,10 @@ pub extern service Cut {
     /// Whether a file could be made there: 1 yes, 0 no, 2 Windows' ransomware protection said no.
     fn can_write(path: [u8]) -> i32 = "papercut_can_write"
     /// Opens the page of Windows Security where programs are allowed through the ransomware protection.
+    /// Starts fetching a web address into a file. 0 when it can't.
+    fn fetch(url: [u8], file: [u8]) -> i32 = "papercut_fetch"
+    /// How that goes: the bytes so far, -1 when done, -2 when it failed.
+    fn fetched() -> i64 = "papercut_fetched"
     /// Whether the ransomware protection of Windows is on.
     fn guarded() -> i32 = "papercut_guarded"
     /// Asks the person, with Windows' own prompt, to let `exe` through it (this program when empty).

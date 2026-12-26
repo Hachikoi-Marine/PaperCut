@@ -174,17 +174,49 @@ void papercut_reveal(const u8 *s, size_t n) {
 }
 
 void papercut_pause(uint32_t ms) { papercut_sleep(ms); }
-// Only Windows has these. Dropping files needs work in the window library first.
-int papercut_drop_on(void) { return 1; }
-i64 papercut_drop_size(void) { return 0; }
-void papercut_drop_take(u8 *out, size_t cap) { (void)out; (void)cap; }
+// Only Windows has these.
 void papercut_test_place(void) {}
 void papercut_allow_page(void) {}
 int papercut_guarded(void) { return 0; }
 int papercut_allow_self(void) { return 2; }
 int papercut_request(const u8 *s, size_t n) { (void)s; (void)n; return 2; }
 
-void papercut_browse(const u8 *s, size_t n) { char *u = text(s, n), *v[] = {"xdg-open", u, NULL}; detach(v); free(u); }
+// ---- updating ----
+i64 papercut_env(const u8 *s, size_t n, u8 *out, size_t cap) { char *k = text(s, n); const char *v = getenv(k); free(k); size_t l = v ? strlen(v) : 0; if (l > cap) return 0; if (l) memcpy(out, v, l); return (i64)l; }
+
+static int in_path(const char *name);
+static pid_t fetcher; static char *fetch_file; static i64 fetch_state = -2;
+// Downloads with what the desktop has: curl, wget or Python. All of them check the server's certificate.
+int papercut_fetch(const u8 *u, size_t un, const u8 *f, size_t fn) {
+    if (fetcher) return 0;
+    char *url = text(u, un), *file = text(f, fn);
+    char *c[] = {"curl", "-fsSL", "--retry", "2", "--connect-timeout", "15", "-A", "PaperCut", "-o", file, url, NULL};
+    char *w[] = {"wget", "-q", "-T", "15", "-U", "PaperCut", "-O", file, url, NULL};
+    char *y[] = {"python3", "-c", "import sys,shutil,urllib.request as r\nshutil.copyfileobj(r.urlopen(r.Request(sys.argv[2],headers={'User-Agent':'PaperCut'}),timeout=15),open(sys.argv[1],'wb'))", file, url, NULL};
+    char **v = in_path("curl") ? c : in_path("wget") ? w : in_path("python3") ? y : NULL;
+    unlink(file); pid_t me = getpid(), pid = v ? fork() : -1;
+    if (!pid) {
+        prctl(PR_SET_PDEATHSIG, SIGKILL); if (getppid() != me) _exit(127);
+        int z = open("/dev/null", O_RDWR); dup2(z, 0); dup2(z, 1); execvp(v[0], v); _exit(127);
+    }
+    free(url); free(fetch_file); fetch_file = file; fetch_state = pid > 0 ? 0 : -2; fetcher = pid > 0 ? pid : 0;
+    return pid > 0;
+}
+i64 papercut_fetched(void) {
+    if (!fetcher) return fetch_state;
+    int st; struct stat s; pid_t r = waitpid(fetcher, &st, WNOHANG);
+    if (!r || (r < 0 && errno == EINTR)) return stat(fetch_file, &s) ? 0 : (i64)s.st_size;
+    fetcher = 0; return fetch_state = r > 0 && WIFEXITED(st) && !WEXITSTATUS(st) ? -1 : -2;
+}
+// Puts `file` where this AppImage is, and starts it as soon as this program has ended.
+int papercut_replace_self(const u8 *s, size_t n) {
+    const char *app = getenv("APPIMAGE"); char *file = text(s, n), pid[24]; struct stat st; int ok = 0;
+    if (app && *app == '/') { mode_t m = stat(app, &st) ? 0755 : (st.st_mode & 0777) | 0100; ok = !chmod(file, m) && !rename(file, app); }
+    free(file); if (!ok) return 0;
+    snprintf(pid, sizeof pid, "%d", (int)getpid());
+    char *v[] = {"sh", "-c", "while kill -0 \"$1\" 2>/dev/null; do sleep 0.1; done; exec \"$2\"", "sh", pid, (char *)app, NULL};
+    detach(v); return 1;
+}
 
 // ---- choosing files: the desktop's own dialog through its portal, or else zenity or kdialog ----
 static char *answer; static atomic_int asking; static int ask_kind; static char ask_name[256];
@@ -201,6 +233,17 @@ static void add_uri(char **res, size_t *n, const char *u) {
     for (; *u; u++) if (*u == '%' && hex(u[1]) >= 0 && hex(u[2]) >= 0) { *o++ = (char)(hex(u[1]) * 16 + hex(u[2])); u += 2; } else *o++ = *u;
     add_path(res, n, p, (size_t)(o - p)); free(p);
 }
+// ---- files dropped on the window: the window library calls papercut_dropped with a list of addresses ----
+static char *dropped; static size_t dropped_len;
+void papercut_dropped(const char *uris, size_t n) {
+    char *all = text((const u8 *)uris, n), *save = NULL;
+    for (char *u = strtok_r(all, "\r\n", &save); u; u = strtok_r(NULL, "\r\n", &save)) add_uri(&dropped, &dropped_len, u);
+    free(all);
+}
+int papercut_drop_on(void) { return 1; }
+i64 papercut_drop_size(void) { return (i64)dropped_len; }
+void papercut_drop_take(u8 *out, size_t cap) { if (dropped && dropped_len <= cap) memcpy(out, dropped, dropped_len); free(dropped); dropped = NULL; dropped_len = 0; }
+
 static void option(DBusMessageIter *opts, const char *key, int type, const void *value) {
     DBusMessageIter e, v; char sig[2] = {(char)type, 0};
     dbus_message_iter_open_container(opts, DBUS_TYPE_DICT_ENTRY, NULL, &e);

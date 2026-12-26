@@ -1,0 +1,140 @@
+/// Updating, the same on every system: ask GitHub for the newest release, download it, check it, and
+/// hand it to `install_update`. All of it shows in one button.
+namespace papercut
+
+@derive(std.Json, Eq, Show)
+pub struct ReleaseFile { name: str, digest: Option<str> = .None, size: i64 = 0 }
+@derive(std.Json, Eq, Show)
+pub struct Release { tag_name: str, assets: Vec<ReleaseFile> }
+
+/// What a release has for this system: the version and its file's fingerprint and size.
+@derive(Eq, Show)
+pub struct Found { version: u32 = 0, digest: str = "", size: i64 = 0 }
+
+/// "v1.2.3" or "1.2.3" as one number that sorts by age. Anything else is `.None`.
+pub fn parse_version(text: str) -> Option<u32> {
+    let t = if text.starts_with("v") { text[1..text.len()].clone() } else { text.clone() }
+    let parts: Vec<u32> = [0]
+    let digits: u64 = 0
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c == '.' {
+            if digits == 0 { return .None }
+            digits = 0
+            parts.push(0)
+        } else if c >= '0' && c <= '9' && digits < 3 {
+            digits += 1
+            let last = parts.len() - 1
+            parts[last] = parts[last] * 10 + (c - '0').to_u32()
+        } else { return .None }
+    }
+    if digits == 0 || parts.len() != 3 { return .None }
+    .Some(parts[0] * 1048576 + parts[1] * 1024 + parts[2])
+}
+
+pub fn version_text(v: u32) -> str { "${v / 1048576}.${v / 1024 % 1024}.${v % 1024}" }
+
+/// The version worth offering, or 0.
+pub fn newer(v: u32) -> u32 { if v > (parse_version(VERSION) ?? 0) { v } else { 0 } }
+
+/// What GitHub's answer says about `file`. `.None` when it is missing or has no fingerprint.
+pub fn read_release(text: str, file: str) -> Option<Found> {
+    let r = try { std.json.decode<Release>(text)? } catch { _ => return .None }
+    let .Some(version) = parse_version(r.tag_name) else { return .None }
+    for f in r.assets {
+        if f.name != file { continue }
+        if f.digest is .Some(d) {
+            if d.starts_with("sha256:") && d.len() == 71 { return .Some(Found { version, digest: d[7..71].clone(), size: f.size }) }
+        }
+    }
+    .None
+}
+
+@derive(Eq)
+pub enum UpStage { Idle, Checking, Newest, Ready, Loading, Installing }
+
+pub struct Upgrade {
+    stage: UpStage = .Idle
+    /// The check at the start keeps to itself unless it finds something.
+    quiet: bool = false
+    /// Go on to download as soon as the check is done.
+    go: bool = false
+    found: Found = Found {}
+    percent: i64 = 0
+}
+
+/// What the update button says.
+pub fn up_label(u: Upgrade) -> str {
+    match u.stage {
+        .Idle => "Check for updates"
+        .Checking => if u.go { "Downloading 0%" } else if u.quiet { "Check for updates" } else { "Checking..." }
+        .Newest => "Up to date"
+        .Ready => "Update to ${version_text(u.found.version)}"
+        .Loading => "Downloading ${u.percent}%"
+        .Installing => "Restarting..."
+    }
+}
+
+fn up_failed(mut s: State, why: str) {
+    if !s.up.quiet { warn(mut s, why) }
+    s.up.stage = if s.up.found.version != 0 { UpStage.Ready } else { UpStage.Idle }
+}
+
+/// Starts looking for a newer version. `go`: then download it too.
+pub fn begin_check(mut s: State, quiet: bool, go: bool) needs { Cut, Win, std.Unsafe } {
+    let feed = update_feed()
+    let url = if feed.is_empty() { "https://api.github.com/repos/$REPO/releases/latest" } else { "${feed}latest.json" }
+    s.up.quiet = quiet
+    s.up.go = go
+    s.up.stage = .Checking
+    if Cut.fetch(raw(url), raw("${data_dir()}update.json")) == 0 { up_failed(mut s, "Couldn't check for updates.") }
+}
+
+/// The update button was pressed.
+pub fn press_update(mut s: State) needs { Cut, Win, std.Unsafe } {
+    match s.up.stage {
+        .Idle => begin_check(mut s, false, false)
+        .Newest => begin_check(mut s, false, false)
+        .Checking => { s.up.quiet = false }
+        // Looks again first, so that an even newer one is not missed.
+        .Ready => if s.job is .None { s.note = ""; begin_check(mut s, false, true) } else { warn(mut s, "Wait until the current job is done, then update.") }
+        .Loading => {}
+        .Installing => {}
+    }
+}
+
+fn begin_download(mut s: State) needs { Cut, Win, std.Unsafe } {
+    let feed = update_feed()
+    let from = if feed.is_empty() { "https://github.com/$REPO/releases/download/v${version_text(s.up.found.version)}/" } else { feed }
+    s.up.stage = .Loading
+    s.up.percent = 0
+    if Cut.fetch(raw("$from$UPDATE_FILE"), raw(update_place())) == 0 { up_failed(mut s, "Couldn't write the update to ${update_place()}") }
+}
+
+/// Call often. True when the button may have changed.
+pub fn step_update(mut s: State) -> bool needs { std.sys.Fs, Cut, Win, std.Unsafe } {
+    if s.up.stage != .Checking && s.up.stage != .Loading { return false }
+    let n = Cut.fetched()
+    if n >= 0 {
+        let p = if s.up.stage == .Loading { std.num.clamp(n * 100 / std.num.max(s.up.found.size, 1), 0, 99) } else { 0 }
+        let moved = p != s.up.percent
+        s.up.percent = p
+        return moved
+    }
+    if s.up.stage == .Checking {
+        let file = "${data_dir()}update.json"
+        let text = if n == -1 { std.sys.Fs.read_text(file) ?? "" } else { "" }
+        let _ = Cut.delete(raw(file))
+        let .Some(found) = read_release(text, UPDATE_FILE) else { up_failed(mut s, "Couldn't check for updates. Are you online?"); return true }
+        if newer(found.version) == 0 { s.up.found = Found {}; s.up.stage = if s.up.quiet { UpStage.Idle } else { UpStage.Newest }; return true }
+        s.up.found = move found
+        if s.up.go { begin_download(mut s) } else { s.up.stage = .Ready }
+        return true
+    }
+    let file = update_place()
+    let problem = if n != -1 { "Couldn't download the update. Check your connection." }
+        else if std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read(file) ?? [])) != s.up.found.digest { "The download was damaged, so it wasn't installed." }
+        else { install_update(mut s, file) }
+    if problem.is_empty() { s.up.stage = .Installing } else { let _ = Cut.delete(raw(file)); up_failed(mut s, problem) }
+    true
+}

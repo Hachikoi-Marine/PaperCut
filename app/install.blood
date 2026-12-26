@@ -21,6 +21,12 @@ pub fn at_home() -> bool needs { std.sys.Fs, Win, std.Unsafe } {
     std.text.eq_ignore_ascii_case(dir, install_dir()) || (std.sys.Fs.exists("${dir}settings.json") ?? false)
 }
 
+/// The window that versions before 0.1.3 updated in.
+fn update_window() -> u64 needs { Win, std.Unsafe } {
+    let title = named("$NAME update")
+    Win.find_window(0, 0, wide(4, "BloodUiWindowClass"), wide(5, title))
+}
+
 /// Closes every running copy and waits for them to be gone.
 fn stop_running() needs { Win, std.Unsafe } {
     wr(SHARED, W_CLOSING, 1)
@@ -29,12 +35,8 @@ fn stop_running() needs { Win, std.Unsafe } {
     if window != 0 { let _ = Win.post(window, WM_CLOSE, 0, 0) }
     let offer = update_window()
     if offer != 0 { let _ = Win.post(offer, WM_CLOSE, 0, 0) }
-    let worker = rd(SHARED, W_WORKER)
-    if worker != 0 { let _ = Win.post_thread(worker, TO_QUIT, 0, 0) }
     for _ in 0..150u64 {
-        let m = Win.open_mutex(0x100000, 0, wide(0, ENGINE_MUTEX))
-        if m == 0 && our_window() == 0 && update_window() == 0 { return }
-        if m != 0 { let _ = Win.close(m) }
+        if our_window() == 0 && update_window() == 0 { return }
         Win.sleep(20)
     }
 }
