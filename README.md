@@ -4,7 +4,7 @@ Simple video editing for Windows and Linux. Cut, copy, paste, done. Written in [
 
 - One video track and as many audio tracks as you like. A new edit starts with one of each.
 - Split, cut, copy, paste, trim and move clips, or mark a section and cut it out of every track at once.
-- Brings in most video, sound and picture files. Each one is converted once into a copy that is quick to edit; your own files are never changed.
+- Drop files on the window (Windows) or click Import. Brings in most video, sound and picture files. Each one is converted once into a copy that is quick to edit; your own files are never changed.
 - Three transitions: fade, through black and wipe.
 - Separate the audio from a video and edit it on its own.
 - Exports MP4, or only the sound as MP3 or WAV.
@@ -13,7 +13,7 @@ Simple video editing for Windows and Linux. Cut, copy, paste, done. Written in [
 
 Get the newest version from [Releases](https://github.com/Hachikoi-Marine/PaperCut/releases/latest).
 
-**Windows 10 and 11:** run `PaperCut-Setup.exe` and click **Install**. Windows may warn about an unknown publisher, because the program isn't signed. If the ransomware protection of Windows is on, the installer asks whether Paper Cut may save in protected folders such as Downloads; Windows then asks you to confirm. That adds only `PaperCut.exe` to its allowed apps, and you can undo it in Windows Security, under Ransomware protection. Remove it from Windows Settings, under Installed apps. To use it without installing, run it with `--portable`.
+**Windows 10 and 11:** run `PaperCut-Setup.exe` and click **Install**. Windows may warn about an unknown publisher, because the program isn't signed. If the ransomware protection of Windows is on, the installer asks whether Paper Cut may save files anywhere; Windows then asks you to confirm. That adds only `PaperCut.exe` to its allowed apps, and you can undo it in Windows Security, under Ransomware protection. Remove it from Windows Settings, under Installed apps. To use it without installing, run it with `--portable`.
 
 **Linux (x86_64):** make `PaperCut-x86_64.AppImage` executable and open it. It needs a desktop with X11 or Wayland and Vulkan. Without FUSE, start it with `--appimage-extract-and-run`.
 

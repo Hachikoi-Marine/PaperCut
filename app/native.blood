@@ -38,6 +38,11 @@ pub extern service Cut {
     fn delete(path: [u8]) -> i32 = "papercut_delete"
     fn remove_dir(path: [u8]) -> i32 = "papercut_remove_dir"
     fn reveal(path: [u8]) = "papercut_reveal"
+    /// Lets files be dropped on the window. 0 while there is no window yet.
+    fn drop_on() -> i32 = "papercut_drop_on"
+    fn drop_size() -> i64 = "papercut_drop_size"
+    fn drop_take(mut out: [u8]) = "papercut_drop_take"
+    fn test_place() = "papercut_test_place"
     fn unpack(path: [u8]) -> i32 = "papercut_unpack"
 }
 

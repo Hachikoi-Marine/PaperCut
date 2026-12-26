@@ -174,7 +174,11 @@ void papercut_reveal(const u8 *s, size_t n) {
 }
 
 void papercut_pause(uint32_t ms) { papercut_sleep(ms); }
-// Only Windows has these.
+// Only Windows has these. Dropping files needs work in the window library first.
+int papercut_drop_on(void) { return 1; }
+i64 papercut_drop_size(void) { return 0; }
+void papercut_drop_take(u8 *out, size_t cap) { (void)out; (void)cap; }
+void papercut_test_place(void) {}
 void papercut_allow_page(void) {}
 int papercut_guarded(void) { return 0; }
 int papercut_allow_self(void) { return 2; }

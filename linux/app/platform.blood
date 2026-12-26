@@ -40,3 +40,5 @@ pub fn ask_update(mut s: State) needs { Win, std.Unsafe } { Win.browse(raw("http
 pub fn check_update(mut s: State) -> bool needs { Win, std.Unsafe } { false }
 pub fn run_self(what: str) needs { Win, std.Unsafe } {}
 pub fn version_text(v: u32) -> str { "$v" }
+
+pub const START_HINT: str = "Import a video to start. Anything ffmpeg can read works."

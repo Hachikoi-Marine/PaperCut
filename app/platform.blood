@@ -50,3 +50,5 @@ pub fn ask_update(mut s: State) needs { Win, std.Unsafe } {
 
 /// Says what went wrong when there is no window.
 pub fn report(text: str) needs { std.sys.Fs, Win, std.Unsafe } { let _ = std.sys.write_text("${data_dir()}render-error.txt", text) ?? () }
+
+pub const START_HINT: str = "Drop a video here or click Import. Anything ffmpeg can read works."

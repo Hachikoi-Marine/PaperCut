@@ -183,13 +183,14 @@ int papercut_poll(int j) {
 void papercut_kill(int j) { if (j >= 0 && j < JOBS && jobs[j]) { if (moves[j]) { moves[j]->stop = 1; WaitForSingleObject(jobs[j], INFINITE); end_move(j); } else { TerminateProcess(jobs[j], 1); WaitForSingleObject(jobs[j], 3000); } CloseHandle(jobs[j]); jobs[j] = NULL; } }
 
 // ---- choosing files, on a thread of its own so that the window keeps working ----
+HWND host_own_window(void); void papercut_test_place(void);
 static char *answer; static volatile LONG asking; static int ask_kind; static wchar_t ask_name[260]; static HWND owner;
 static DWORD WINAPI ask(void *unused) {
     (void)unused; char *res = NULL; size_t n = 0; IFileDialog *d = NULL; IShellItemArray *many = NULL; int save = ask_kind >= 2;
     static const COMDLG_FILTERSPEC types[4][3] = {
         {{L"Video, sound and pictures", L"*.mp4;*.mov;*.mkv;*.webm;*.avi;*.wmv;*.flv;*.m4v;*.mpg;*.mpeg;*.ts;*.mts;*.m2ts;*.3gp;*.ogv;*.vob;*.mxf;*.gif;*.mp3;*.wav;*.flac;*.m4a;*.aac;*.ogg;*.opus;*.wma;*.png;*.jpg;*.jpeg;*.bmp"}, {L"All files", L"*.*"}},
         {{L"Paper Cut project", L"*.papercut"}, {L"All files", L"*.*"}}, {{L"Paper Cut project", L"*.papercut"}, {L"All files", L"*.*"}}, {{L"MP4 video", L"*.mp4"}, {L"MP3, sound only", L"*.mp3"}, {L"WAV, sound only", L"*.wav"}}};
-    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED); papercut_test_place();
     HRESULT r = CoCreateInstance(save ? &CLSID_FileSaveDialog : &CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, save ? &IID_IFileSaveDialog : &IID_IFileOpenDialog, (void **)&d);
     if (SUCCEEDED(r)) {
         IFileDialog_SetFileTypes(d, ask_kind == 3 ? 3 : 2, types[ask_kind]);
@@ -219,7 +220,7 @@ static DWORD WINAPI ask(void *unused) {
 // 0 import, 1 open a project, 2 save a project, 3 export.
 int papercut_ask(int kind, const u8 *name, size_t nn) {
     if (kind < 0 || kind > 3 || InterlockedCompareExchange(&asking, 1, 0)) return 0;
-    wchar_t *w = wide_n(name, nn); wcsncpy(ask_name, w, 259); free(w); ask_kind = kind; owner = GetActiveWindow();
+    wchar_t *w = wide_n(name, nn); wcsncpy(ask_name, w, 259); free(w); ask_kind = kind; owner = host_own_window();
     HANDLE t = CreateThread(NULL, 0, ask, NULL, 0, NULL); if (!t) { asking = 0; return 0; }
     CloseHandle(t); return 1;
 }

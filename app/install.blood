@@ -126,7 +126,7 @@ pub fn logo_view<M>(mut v: ui.View<M>, w: u64, h: u64, id: ui.ImageId) {
 fn ask_view(mut v: ui.View<Step>, problem: str) {
     let ink = v.style(words(13.0, ui.FACE_REGULAR, INK_RGB))
     v.col("why", ui.Box { gap: 4.0, align: .Center }) { mut v =>
-        v.text("ask1", "Let $NAME save in Downloads, Documents and Videos?", ink)
+        v.text("ask1", "Let $NAME save files anywhere on this PC?", ink)
         v.text("ask2", if problem.is_empty() { "Windows asks you to confirm." } else { problem.clone() }, v.style(words(13.0, ui.FACE_REGULAR, MUTED_RGB)))
     }
     v.row("choice", ui.Box { gap: 8.0, align: .Center, justify: .Center }) { mut v =>
@@ -154,7 +154,7 @@ fn allow_installed() -> str needs { std.sys.Fs, Cut, Win, std.Unsafe } {
             ""
         }
         1 => "You said no in the Windows prompt. You can also do this later."
-        _ => "Windows refused it. You can still save in other folders."
+        _ => "Windows refused it. Some folders may stay blocked."
     }
 }
 

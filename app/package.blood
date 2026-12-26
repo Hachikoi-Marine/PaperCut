@@ -54,8 +54,8 @@ Package {
             "VirtualAlloc",
         ]
         windows: Link {
-            c_sources: ["shortcut.c", "download.c", "media.c", "host_win.c", "allow.c"]
-            libs: ["advapi32", "user32", "gdi32", "shell32", "ole32", "uuid", "windowscodecs", "winmm", "cabinet", "wbemuuid", "oleaut32"]
+            c_sources: ["shortcut.c", "download.c", "media.c", "host_win.c", "allow.c", "drop.c"]
+            libs: ["advapi32", "user32", "gdi32", "shell32", "ole32", "uuid", "windowscodecs", "winmm", "cabinet", "wbemuuid", "comctl32", "oleaut32"]
         }
     }
 }

@@ -42,6 +42,8 @@ pub struct State {
     /// The same, while the edit is being saved first.
     after_save: u8 = 0
     quit: bool = false
+    /// A project that was dropped on the window, while unsaved changes are asked about.
+    dropped: str = ""
     help: bool = false
     blocked: Option<Blocked> = .None
     settings: Settings = Settings {}
@@ -130,7 +132,10 @@ fn leave(mut s: State, what: u8) needs { std.sys.Fs, Cut } { if unsaved(s) { s.b
 
 fn go_on(mut s: State, what: u8) needs { std.sys.Fs, Cut } {
     if what == LEAVE_NEW { start_new(mut s) }
-    else if what == LEAVE_OPEN { ask(mut s, ASK_OPEN, "") }
+    else if what == LEAVE_OPEN {
+        let f = std.mem.replace(mut s.dropped, "")
+        if f.is_empty() { ask(mut s, ASK_OPEN, "") } else { cancel(mut s); s.note = ""; open_file(mut s, f); s.zoom_all = true }
+    }
     else if what == LEAVE_CLOSE { s.quit = true }
 }
 
@@ -146,7 +151,7 @@ fn finish_leaving(mut s: State) needs { std.sys.Fs, Cut } {
     if s.after_save == 0 || !(s.asking is .None) || !(s.blocked is .None) { return }
     let what = s.after_save
     s.after_save = 0
-    if s.saved { go_on(mut s, what) }
+    if s.saved { go_on(mut s, what) } else { s.dropped = "" }
 }
 
 fn start_new(mut s: State) needs { std.sys.Fs, Cut } {
@@ -162,11 +167,11 @@ fn on(mut s: State, move msg: Msg) needs { std.sys.Fs, Cut, Win, std.Unsafe } {
     match move msg {
         .Import => ask(mut s, ASK_IMPORT, "")
         .New => leave(mut s, LEAVE_NEW)
-        .Open => leave(mut s, LEAVE_OPEN)
+        .Open => { s.dropped = ""; leave(mut s, LEAVE_OPEN) }
         .Close => if closing_quietly() { s.quit = true } else if s.asking is .None { leave(mut s, LEAVE_CLOSE) }
         .Sure => { let what = s.confirm; s.confirm = 0; if what == LEAVE_CLOSE { forget_changes(mut s) }; go_on(mut s, what) }
         .SaveFirst => { s.after_save = s.confirm; s.confirm = 0; on(mut s, Msg.Save) }
-        .Back => { s.confirm = 0; s.blocked = .None; if s.help { s.help = false; if s.settings.tips { s.settings.tips = false; let _ = save_settings(s.settings) } } }
+        .Back => { s.confirm = 0; s.dropped = ""; s.blocked = .None; if s.help { s.help = false; if s.settings.tips { s.settings.tips = false; let _ = save_settings(s.settings) } } }
         .Save => if s.file.is_empty() { ask(mut s, ASK_SAVE, "My edit.papercut") } else { let f = s.file.clone(); save_as(mut s, f) }
         .SaveAs => { let n = if s.file.is_empty() { "My edit.papercut" } else { file_name(s.file) }; ask(mut s, ASK_SAVE, n) }
         .Export => { let n = if s.file.is_empty() { "My edit" } else { stem(file_name(s.file)) }; if s.total > 0 { ask(mut s, ASK_EXPORT, n) } }
@@ -376,7 +381,7 @@ fn details(s: State, mut v: ui.View<Msg>) {
                 if chosen_video(s) && !c.mute { option(mut v, "sep", "Separate audio", false, .Separate) }
             }
         } else {
-            v.text("hint", if s.total == 0 { "Import a video to start. Anything ffmpeg can read works." } else { "Click a clip to choose it. Drag its ends to trim. Hold Shift and drag to mark a section." }, muted)
+            v.text("hint", if s.total == 0 { START_HINT } else { "Click a clip to choose it. Drag its ends to trim. Hold Shift and drag to mark a section." }, muted)
         }
     }
 }
@@ -493,9 +498,9 @@ pub fn draw(s: State, mut v: ui.View<Msg>) needs { Cut } {
                 v.text("b1", "Windows refused the change, so its settings were opened instead.", muted)
                 v.text("b2", "Add PaperCut.exe there, or pick another folder.", muted)
             } else {
-                v.text("b1", "Windows protects this folder from apps it doesn't know.", muted)
-                v.text("b2", if refused == 1 { "It's still blocked, because the Windows prompt was declined." } else { "Allow Paper Cut to save there? Windows asks you to confirm." }, muted)
-                v.text("b3", "This is only needed once, and your edit is safe.", muted)
+                v.text("b1", "Windows keeps apps it doesn't know out of some folders.", muted)
+                v.text("b2", if refused == 1 { "It's still blocked, because the Windows prompt was declined." } else { "Let Paper Cut save files anywhere on this PC?" }, muted)
+                v.text("b3", "Windows asks you to confirm, only this once. Your edit is safe.", muted)
             }
             blocked_buttons(mut v, guarded)
         })
@@ -519,6 +524,20 @@ fn paint(s: State, mut into: Vec<u8>, w: i64, h: i64) -> bool needs { Cut } {
 /// Opens a project, or queues media to bring in.
 fn take_files(mut s: State, files: [str]) needs { std.sys.Fs, Cut } {
     for f in files { if std.text.lower(f).ends_with(".papercut") { open_file(mut s, f) } else { s.queue.push(Want { path: f.clone() }) } }
+}
+
+/// Files dropped on the window: a project opens, everything else is imported.
+fn take_drop(mut s: State) needs { std.sys.Fs, Cut } {
+    let buf: Vec<u8> = []
+    for _ in 0..Cut.drop_size() { buf.push(0) }
+    Cut.drop_take(mut buf)
+    // Not while something else is being asked.
+    if s.confirm != 0 || !(s.asking is .None) || !(s.blocked is .None) { return }
+    s.help = false
+    for f in (std.text.from_utf8_slice(buf) ?? "").split("\n") {
+        if std.text.lower(f).ends_with(".papercut") { s.dropped = f.clone(); leave(mut s, LEAVE_OPEN); return }
+        if !f.is_empty() { s.queue.push(Want { path: f.clone() }) }
+    }
 }
 
 /// Exports a project without a window, converting its media first when needed.
@@ -559,6 +578,7 @@ pub fn run_window(files: Vec<str>) -> u8 needs { std.sys.Fs, Cut, Win, ui.Window
     let pixels: Vec<u8> = []
     let shown: i64 = -1
     let first = true
+    let droppable = false
     let going = true
     while going {
         if check_update(mut s) { r.invalidate_all() }
@@ -573,6 +593,8 @@ pub fn run_window(files: Vec<str>) -> u8 needs { std.sys.Fs, Cut, Win, ui.Window
                 r.invalidate_all()
             }
         }
+        if !droppable && !first { droppable = Cut.drop_on() != 0 }
+        if Cut.drop_size() > 0 { take_drop(mut s); r.invalidate_all() }
         finish_leaving(mut s)
         if s.quit { break }
         if s.playing {
