@@ -468,6 +468,7 @@ pub fn run_render(project: str, out: str) -> u8 needs { std.sys.Fs, Cut, Win, st
         if s.job is .None && s.queue.len() == 0 {
             if asked { return 1 }
             asked = true
+            if s.total == 0 { report("There is nothing to export in $project."); return 3 }
             begin_export(mut s, out)
             if s.job is .None { report(s.note); return 1 }
         }

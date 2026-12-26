@@ -48,17 +48,19 @@ try:
     x("key", "End"); x("key", "ctrl+v"); until("pastes it", lambda: sum(lens()) == 180)
     before = sum(sound()); x("key", "ctrl+i"); until("imports through the dialog", lambda: sum(sound()) > before)
     x("key", "Home"); x("key", "space"); time.sleep(1.5); shot("playing"); x("key", "space")
-    shot("edited"); x("windowclose", win) if False else x("key", "alt+F4")
+    x("key", "Home"); shot("edited")
 finally:
     if p.poll() is None: p.terminate()
     try: p.wait(10)
     except subprocess.TimeoutExpired: p.kill()
+saved = out / "saved.papercut"; saved.write_text(json.dumps(json.loads(session.read_text())["project"]))
 for name in ("out.mp4", "out.mp3"):
-    r = subprocess.run([app, "--render", session, out / name], env=env, capture_output=True, text=True, timeout=120)
+    r = subprocess.run([app, "--render", saved, out / name], env=env, capture_output=True, text=True, timeout=120)
     assert r.returncode == 0, (name, r.returncode, r.stderr[-2000:])
 info = subprocess.run([ff, "-i", out / "out.mp4", "-map", "0:v", "-f", "null", "-"], capture_output=True, text=True).stderr
 frames = int(re.findall(r"frame=\s*(\d+)", info)[-1]); need = max([sum(lens())] + [c["at"] + c["len"] for t in edit()["audio"] for c in t["clips"]])
 assert frames == need, (frames, need); assert "Audio: aac" in info, info
 print("ok   exports every frame:", frames)
 assert subprocess.run([app, "--render", session], env=env, capture_output=True).returncode == 2
-print("ok   refuses a wrong command")
+r = subprocess.run([app, "--render", session, out / "no.mp4"], env=env, capture_output=True, text=True); assert r.returncode == 3 and "nothing to export" in r.stderr, r
+print("ok   refuses a wrong command and an empty project")
