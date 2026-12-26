@@ -6,7 +6,7 @@ namespace papercut
 @derive(Eq)
 pub struct Want { path: str, media: i64 = -1 }
 
-pub enum Stage { Probe, Convert, Export }
+pub enum Stage { Probe, Convert, Export, Place }
 
 pub struct Job {
     stage: Stage
@@ -21,6 +21,9 @@ pub struct Job {
     all: i64 = 1
     out: str = ""
 }
+
+/// A folder that nothing could be written to. `guarded` when it was the ransomware protection of Windows.
+pub struct Blocked { folder: str, kind: i32, guarded: bool }
 
 @derive(std.Json)
 pub struct Session { project: Project = Project {}, file: str = "", saved: bool = true }
@@ -54,7 +57,7 @@ fn delete_media(dir: str) needs { Cut } {
 fn clear_export(s: State, steps: u64) needs { Cut } {
     let dir = "${media_dir(s)}/export"
     for i in 0..steps { let _ = Cut.delete(raw("$dir/part$i.mp4")) }
-    for f in ["sound.pcm", "parts.txt", "progress.txt"] { let _ = Cut.delete(raw("$dir/$f")) }
+    for f in ["sound.pcm", "parts.txt", "progress.txt", "out.mp4", "out.mp3", "out.wav"] { let _ = Cut.delete(raw("$dir/$f")) }
 }
 
 fn launch(s: State, args: Vec<str>, cwd: str, log: str) -> i32 needs { Cut } { Cut.run(raw(std.text.join(args, SEP)), raw(cwd), raw(log)) }
@@ -84,7 +87,23 @@ pub fn keep(mut s: State) needs { std.sys.Fs } {
     if !write_file("${s.home}session.papercut", text) { warn(mut s, "Couldn't save your work in ${s.home}") }
 }
 
-pub fn save_as(mut s: State, path: str) needs { std.sys.Fs } {
+/// The folder a file goes in, by its name.
+fn folder_name(path: str) -> str {
+    let parts = path.replace("\\", "/").split("/")
+    if parts.len() > 2 { parts[parts.len() - 2].clone() } else { path.clone() }
+}
+
+/// Looks before writing, so that a folder that is off limits gets a clear answer.
+fn may_write(mut s: State, path: str, kind: i32) -> bool needs { Cut } {
+    let r = Cut.can_write(raw(path))
+    if r == 1 { return true }
+    warn(mut s, "Couldn't save in ${folder_name(path)}")
+    s.blocked = .Some(Blocked { folder: folder_name(path), kind, guarded: r == 2 })
+    false
+}
+
+pub fn save_as(mut s: State, path: str) needs { std.sys.Fs, Cut } {
+    if !may_write(mut s, path, ASK_SAVE) { return }
     if !write_file(path, s.project.text()) { warn(mut s, "Couldn't save $path"); return }
     s.file = path.clone()
     s.saved = true
@@ -220,11 +239,13 @@ pub fn begin_export(mut s: State, path: str) needs { std.sys.Fs, Cut } {
     for m in s.project.media { if std.text.eq_ignore_ascii_case(m.path.replace("\\", "/"), path.replace("\\", "/")) { warn(mut s, "That would overwrite ${m.name}, which this project uses. Pick another name."); return } }
     let low = std.text.lower(path)
     let path = if low.ends_with(".mp4") || sound_only(path) { path.clone() } else { "$path.mp4" }
+    if !may_write(mut s, path, ASK_EXPORT) { return }
     let p = s.project.clone()
     if p.w == 0 { p.w = 1280; p.h = 720 }
     let ext = path[path.len() - 4..path.len()].clone()
-    let steps = p.export_steps(s.ffmpeg, "${path[0..path.len() - 4]}.part$ext")
+    // Made in our own folder and moved by us, so only this program needs to be allowed in the other one.
     let dir = "${media_dir(s)}/export"
+    let steps = p.export_steps(s.ffmpeg, "$dir/out${std.text.lower(ext)}")
     let _ = std.sys.Fs.make_dir_all(dir) ?? ()
     let ready = Cut.mix_save(raw("$dir/sound.pcm"), p.samples(s.total)) != 0 && write_file("$dir/parts.txt", parts_list(steps.len()))
     if !ready { warn(mut s, "Couldn't write the sound. Is the disk full?"); return }
@@ -246,11 +267,20 @@ fn after_step(mut s: State, move j: Job, ok: bool) needs { std.sys.Fs, Cut } {
         let proc = launch(s, j.steps[step].args, media_dir(s), "$dir/log.txt")
         if proc >= 0 { s.job = .Some(Job { proc, step, done, ..j }); return }
     }
-    let good = ok && j.step + 1 == j.steps.len() && Cut.rename(raw(part_name(j.out)), raw(j.out)) != 0
-    let why = if ok { "" } else { last_line(read_loose("$dir/log.txt")) }
+    if ok && j.step + 1 == j.steps.len() {
+        let ext = std.text.lower(j.out[j.out.len() - 4..j.out.len()])
+        let proc = Cut.place(raw("$dir/out$ext"), raw(part_name(j.out)), raw(j.out))
+        if proc >= 0 { s.job = .Some(Job { stage: .Place, proc, ..j }); return }
+    }
+    let why = last_line(read_loose("$dir/log.txt"))
+    clear_export(s, j.steps.len())
+    warn(mut s, "The export failed. $why")
+}
+
+fn after_place(mut s: State, move j: Job, good: bool) needs { Cut } {
     if !good { let _ = Cut.delete(raw(part_name(j.out))) }
     clear_export(s, j.steps.len())
-    if good { say(mut s, "Exported ${file_name(j.out)}"); s.exported = j.out.clone() } else { warn(mut s, "The export failed. $why") }
+    if good { say(mut s, "Exported ${file_name(j.out)}"); s.exported = j.out.clone() } else { warn(mut s, "Couldn't write ${file_name(j.out)} in ${folder_name(j.out)}. Is the disk full, or the file open somewhere?") }
 }
 
 // ---- looking in on it ----
@@ -267,6 +297,7 @@ fn percent_of(s: State, j: Job) -> i64 needs { std.sys.Fs } {
             let now = progress_us(read_loose("${media_dir(s)}/export/progress.txt")) * s.project.num / s.project.den / 1000000
             (j.done + std.num.min(now, j.steps[j.step].frames)) * 100 / std.num.max(j.all, 1)
         }
+        .Place => 99
     }
 }
 
@@ -286,6 +317,7 @@ pub fn work(mut s: State) -> bool needs { std.sys.Fs, Cut } {
             .Probe => after_probe(mut s, move j)
             .Convert => after_convert(mut s, move j, code == 0)
             .Export => after_step(mut s, move j, code == 0)
+            .Place => after_place(mut s, move j, code == 0)
         }
         return true
     }
@@ -303,7 +335,8 @@ pub fn cancel(mut s: State) needs { Cut } {
         match j.stage {
             .Probe => {}
             .Convert => delete_media("${key_dir(s, j.key)}.tmp")
-            .Export => { let _ = Cut.delete(raw(part_name(j.out))); clear_export(s, j.steps.len()) }
+            .Export => clear_export(s, j.steps.len())
+            .Place => { let _ = Cut.delete(raw(part_name(j.out))); clear_export(s, j.steps.len()) }
         }
         say(mut s, "Cancelled")
     }
@@ -331,7 +364,7 @@ pub fn remove_media(dir: str) needs { std.sys.Fs, Cut } {
     let found = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
     for d in found { if plain_key(d.name.replace(".tmp", "")) { delete_media("$dir/${d.name}") } }
     for i in 0..1000u64 { if Cut.delete(raw("$dir/export/part$i.mp4")) == 0 { break } }
-    for f in ["sound.pcm", "parts.txt", "progress.txt", "log.txt"] { let _ = Cut.delete(raw("$dir/export/$f")) }
+    for f in ["sound.pcm", "parts.txt", "progress.txt", "log.txt", "out.mp4", "out.mp3", "out.wav"] { let _ = Cut.delete(raw("$dir/export/$f")) }
     let _ = Cut.remove_dir(raw("$dir/export"))
     let _ = Cut.delete(raw("$dir/probe.txt"))
     let _ = Cut.remove_dir(raw(dir))

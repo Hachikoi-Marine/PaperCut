@@ -1,6 +1,6 @@
 Package {
     name: "papercut"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "papercut.main"
     deps: [Dep { name: "ui", allow_ffi: true }, Dep { name: "ui.app", allow_ffi: true }]
     ffi: Ffi {

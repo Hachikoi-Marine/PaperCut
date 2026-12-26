@@ -22,6 +22,12 @@ pub extern service Cut {
     fn answer(mut out: [u8]) -> i64 = "papercut_answer"
     fn stat(path: [u8], when: i32) -> i64 = "papercut_stat"
     fn rename(from: [u8], to: [u8]) -> i32 = "papercut_rename"
+    /// Starts moving a finished export to where it belongs, by way of `part` next to it. Ends like `run`.
+    fn place(from: [u8], part: [u8], to: [u8]) -> i32 = "papercut_place"
+    /// Whether a file could be made there: 1 yes, 0 no, 2 Windows' ransomware protection said no.
+    fn can_write(path: [u8]) -> i32 = "papercut_can_write"
+    /// Opens the page of Windows Security where programs are allowed through the ransomware protection.
+    fn allow_page() = "papercut_allow_page"
     fn delete(path: [u8]) -> i32 = "papercut_delete"
     fn remove_dir(path: [u8]) -> i32 = "papercut_remove_dir"
     fn reveal(path: [u8]) = "papercut_reveal"

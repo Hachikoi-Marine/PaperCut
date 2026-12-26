@@ -39,6 +39,7 @@ i64 papercut_stat(const u8 *s, size_t n, int when) {
 int papercut_rename(const u8 *a, size_t an, const u8 *b, size_t bn) { wchar_t *x = wide_n(a, an), *y = wide_n(b, bn); int ok = MoveFileExW(x, y, MOVEFILE_REPLACE_EXISTING); free(x); free(y); return ok; }
 int papercut_delete(const u8 *s, size_t n) { wchar_t *w = wide_n(s, n); int ok = DeleteFileW(w); free(w); return ok; }
 int papercut_remove_dir(const u8 *s, size_t n) { wchar_t *w = wide_n(s, n); int ok = RemoveDirectoryW(w); free(w); return ok; }
+void papercut_allow_page(void) { ShellExecuteW(NULL, NULL, L"windowsdefender://allowappthroughfolder/", NULL, NULL, SW_SHOWNORMAL); }
 // Opens the folder a file is in, with the file selected.
 void papercut_reveal(const u8 *s, size_t n) {
     wchar_t *w = wide_n(s, n); for (wchar_t *c = w; *c; c++) if (*c == '/') *c = '\\';
@@ -106,6 +107,9 @@ i64 host_audio_played(void) { MMTIME t = {.wType = TIME_SAMPLES}; return dev && 
 // ---- other programs ----
 #define JOBS 16
 static HANDLE jobs[JOBS], group;
+// Moves of finished files run on threads; the rest of the jobs are programs.
+typedef struct { wchar_t *from, *part, *to; volatile LONG stop; } Move;
+static Move *moves[JOBS];
 
 // Quotes one argument the way Windows programs take them apart again.
 static wchar_t *quote(wchar_t *o, const wchar_t *a) {
@@ -139,14 +143,43 @@ int papercut_run(const u8 *args, size_t an, const u8 *cwd, size_t cn, const u8 *
     ResumeThread(pi.hThread); CloseHandle(pi.hThread); jobs[slot] = pi.hProcess;
     return slot;
 }
+static void end_move(int j) { Move *m = moves[j]; moves[j] = NULL; free(m->from); free(m->part); free(m->to); free(m); }
+static DWORD CALLBACK moving(LARGE_INTEGER a, LARGE_INTEGER b, LARGE_INTEGER c, LARGE_INTEGER d, DWORD e, DWORD f, HANDLE g, HANDLE h, void *m) {
+    (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; return ((Move *)m)->stop ? PROGRESS_CANCEL : PROGRESS_CONTINUE;
+}
+static DWORD WINAPI move(void *p) {
+    Move *m = p;
+    return !(MoveFileWithProgressW(m->from, m->part, moving, m, MOVEFILE_COPY_ALLOWED | MOVEFILE_REPLACE_EXISTING) && !m->stop && MoveFileExW(m->part, m->to, MOVEFILE_REPLACE_EXISTING));
+}
+int papercut_place(const u8 *a, size_t an, const u8 *p, size_t pn, const u8 *b, size_t bn) {
+    int slot = 0; while (slot < JOBS && jobs[slot]) slot++;
+    Move *m = slot < JOBS ? calloc(1, sizeof *m) : NULL; if (!m) return -1;
+    m->from = wide_n(a, an); m->part = wide_n(p, pn); m->to = wide_n(b, bn); moves[slot] = m;
+    if (!(jobs[slot] = CreateThread(NULL, 0, move, m, 0, NULL))) { end_move(slot); return -1; }
+    return slot;
+}
+// Tries with a file of its own next to `path`, which is gone again at once.
+int papercut_can_write(const u8 *s, size_t n) {
+    wchar_t *w = wide_n(s, n), *t = malloc((wcslen(w) + 40) * 2); swprintf(t, wcslen(w) + 40, L"%ls.%lu.try", w, GetCurrentProcessId());
+    HANDLE h = CreateFileW(t, GENERIC_WRITE | DELETE, 0, NULL, CREATE_NEW, FILE_FLAG_DELETE_ON_CLOSE, NULL); DWORD e = GetLastError(); int r = 1;
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    else {
+        // "No such file" from a folder that is there is how the ransomware protection answers.
+        wchar_t *q = wcsrchr(t, '/'), *z = wcsrchr(t, '\\'); if (!q || (z && z > q)) q = z;
+        if (q) q[1] = 0;
+        r = e == ERROR_FILE_NOT_FOUND && q && GetFileAttributesW(t) != INVALID_FILE_ATTRIBUTES ? 2 : 0;
+    }
+    free(w); free(t); return r;
+}
 // -1 while it runs, then its exit code, once.
 int papercut_poll(int j) {
     if (j < 0 || j >= JOBS || !jobs[j]) return 1;
     if (WaitForSingleObject(jobs[j], 0) == WAIT_TIMEOUT) return -1;
-    DWORD code = 1; GetExitCodeProcess(jobs[j], &code); CloseHandle(jobs[j]); jobs[j] = NULL;
+    DWORD code = 1; if (moves[j]) { GetExitCodeThread(jobs[j], &code); end_move(j); } else GetExitCodeProcess(jobs[j], &code);
+    CloseHandle(jobs[j]); jobs[j] = NULL;
     return code ? 1 : 0;
 }
-void papercut_kill(int j) { if (j >= 0 && j < JOBS && jobs[j]) { TerminateProcess(jobs[j], 1); WaitForSingleObject(jobs[j], 3000); CloseHandle(jobs[j]); jobs[j] = NULL; } }
+void papercut_kill(int j) { if (j >= 0 && j < JOBS && jobs[j]) { if (moves[j]) { moves[j]->stop = 1; WaitForSingleObject(jobs[j], INFINITE); end_move(j); } else { TerminateProcess(jobs[j], 1); WaitForSingleObject(jobs[j], 3000); } CloseHandle(jobs[j]); jobs[j] = NULL; } }
 
 // ---- choosing files, on a thread of its own so that the window keeps working ----
 static char *answer; static volatile LONG asking; static int ask_kind; static wchar_t ask_name[260]; static HWND owner;
@@ -159,8 +192,9 @@ static DWORD WINAPI ask(void *unused) {
     HRESULT r = CoCreateInstance(save ? &CLSID_FileSaveDialog : &CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, save ? &IID_IFileSaveDialog : &IID_IFileOpenDialog, (void **)&d);
     if (SUCCEEDED(r)) {
         IFileDialog_SetFileTypes(d, ask_kind == 3 ? 3 : 2, types[ask_kind]);
+        // Without FOS_NOTESTFILECREATE, Windows says that a file "wasn't found" when it blocks a folder. The app explains it better.
         if (save) { IFileDialog_SetFileName(d, ask_name); IFileDialog_SetDefaultExtension(d, ask_kind == 3 ? L"mp4" : L"papercut"); }
-        DWORD o = 0; IFileDialog_GetOptions(d, &o); IFileDialog_SetOptions(d, o | FOS_FORCEFILESYSTEM | (ask_kind == 0 ? FOS_ALLOWMULTISELECT : 0));
+        DWORD o = 0; IFileDialog_GetOptions(d, &o); IFileDialog_SetOptions(d, o | FOS_FORCEFILESYSTEM | (save ? FOS_NOTESTFILECREATE : 0) | (ask_kind == 0 ? FOS_ALLOWMULTISELECT : 0));
         r = IFileDialog_Show(d, owner);
     }
     if (SUCCEEDED(r)) {

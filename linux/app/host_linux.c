@@ -131,6 +131,29 @@ int papercut_run(const u8 *args, size_t an, const u8 *cwd, size_t cn, const u8 *
     if (pid < 0) return -1;
     jobs[slot] = pid; return slot;
 }
+// Moves a finished file in a process of its own, since another disk means copying all of it.
+int papercut_place(const u8 *a, size_t an, const u8 *p, size_t pn, const u8 *b, size_t bn) {
+    int slot = 0; while (slot < JOBS && jobs[slot]) slot++;
+    if (slot == JOBS) return -1;
+    char *from = text(a, an), *part = text(p, pn), *to = text(b, bn); pid_t me = getpid(), pid = fork();
+    if (!pid) {
+        static char buf[1 << 20]; prctl(PR_SET_PDEATHSIG, SIGKILL); if (getppid() != me) _exit(1);
+        if (!rename(from, to)) _exit(0);
+        int in = open(from, O_RDONLY | O_CLOEXEC), out = open(part, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); ssize_t g = -1;
+        if (in < 0 || out < 0) _exit(1);
+        while ((g = read(in, buf, sizeof buf)) > 0) for (ssize_t d = 0, w; d < g; d += w) if ((w = write(out, buf + d, (size_t)(g - d))) <= 0) _exit(1);
+        if (g || fsync(out) || close(out) || rename(part, to)) _exit(1);
+        unlink(from); _exit(0);
+    }
+    free(from); free(part); free(to);
+    if (pid < 0) return -1;
+    jobs[slot] = pid; return slot;
+}
+int papercut_can_write(const u8 *s, size_t n) {
+    char *p = text(s, n), t[PATH_MAX]; snprintf(t, sizeof t, "%s.%d.try", p, (int)getpid()); free(p);
+    int fd = open(t, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600); if (fd < 0) return 0;
+    close(fd); unlink(t); return 1;
+}
 int papercut_poll(int j) {
     int st; if (j < 0 || j >= JOBS || !jobs[j]) return 1;
     pid_t r = waitpid(jobs[j], &st, WNOHANG);
@@ -149,6 +172,8 @@ void papercut_reveal(const u8 *s, size_t n) {
     char *p = text(s, n), *slash = strrchr(p, '/'); if (slash && slash != p) *slash = 0;
     char *v[] = {"xdg-open", p, NULL}; detach(v); free(p);
 }
+
+void papercut_allow_page(void) {}
 
 // ---- choosing files: the desktop's own dialog through its portal, or else zenity or kdialog ----
 static char *answer; static atomic_int asking; static int ask_kind; static char ask_name[256];
